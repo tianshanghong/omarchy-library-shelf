@@ -25,6 +25,6 @@
       "loans"
     ],
     "allowMultiple": false,
-    "defaultSection": "centerEnd"
+    "defaultSection": "center"
   }
 }
