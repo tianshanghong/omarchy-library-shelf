@@ -2,6 +2,8 @@
 
 An Omarchy shell bar widget and popup panel for tracking public library checkouts, hold pickup deadlines, queue positions, one-click renewals, Libby/OverDrive digital availability, Goodreads reading lists, and reading topics.
 
+![Library Shelf preview](preview.png)
+
 ## Features
 
 - **Any BiblioCommons or Vega Discover Library Worldwide**: Add any `*.bibliocommons.com` or Vega Discover (`*.iiivega.com` or custom library catalog domain) library by URL or subdomain slug (for example `seattle.bibliocommons.com`, `tpl`, or `catalog.examplelibrary.org`). Platform, display name, pickup branches, and OverDrive/Libby catalog keys are detected automatically.
