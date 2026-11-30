@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "wwang.library-shelf",
+  "name": "Library Shelf",
+  "version": "1.0.0",
+  "author": "wwang",
+  "license": "MIT",
+  "description": "Track public library checkouts, holds, pickup and return due dates, renewals, Libby availability, Goodreads shelves, and reading topics for BiblioCommons and Vega Discover libraries.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Library Shelf",
+    "description": "Public library loans, holds, renewals, Libby & Goodreads discovery.",
+    "category": "Info",
+    "aliases": [
+      "library",
+      "books",
+      "goodreads",
+      "libby",
+      "holds",
+      "loans"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "centerEnd"
+  }
+}

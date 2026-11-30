@@ -1,0 +1,200 @@
+{
+  "app.title": "图书馆书架",
+  "app.subtitle.loans": {
+    "other": "%1 本借阅中"
+  },
+  "app.subtitle.holds": {
+    "other": "%1 本预约中"
+  },
+  "app.subtitle.ready": {
+    "other": "%1 本可取书"
+  },
+  "app.subtitle.empty": "暂无借阅或预约记录",
+  "tab.shelf": "书架",
+  "tab.discover": "找书",
+  "tab.accounts": "账户",
+  "action.refresh": "同步图书馆与 Goodreads",
+  "action.syncing": "同步中...",
+  "action.renew": "续借",
+  "action.renewDueSoon": "续借临期 (%1)",
+  "action.placeHold": "预约",
+  "action.cancelHold": "取消预约",
+  "action.open": "打开",
+  "action.openLibby": "打开 Libby",
+  "action.connect": "绑定借书卡",
+  "action.disconnect": "解绑",
+  "action.save": "保存",
+  "action.cancel": "取消",
+  "action.remove": "移除",
+  "action.search": "搜索",
+  "action.searching": "搜索中...",
+  "action.working": "处理中...",
+  "action.clearSearch": "清除",
+  "action.showAll": "显示全部 (%1)",
+  "action.showLess": "收起",
+  "action.add": "添加",
+  "action.check": "搜馆藏",
+  "action.manualOverrides": "自定义名称与 Libby 标识",
+  "action.advancedImport": "RSS 订阅与 CSV 导入",
+  "action.removeLibrary": "移除图书馆",
+  "action.openAccounts": "配置图书馆",
+  "action.trackItem": "手动记录",
+  "action.syncGoodreads": "同步 Goodreads",
+  "action.importCsv": "导入 CSV",
+  "section.readyPickup": "待取预约",
+  "section.checkedOut": "当前借阅",
+  "section.waitingHolds": "排队预约",
+  "section.searchLibraries": "搜索图书馆与 Libby",
+  "section.researchTopics": "阅读主题",
+  "section.goodreads": "Goodreads 书单",
+  "section.availability": "各馆可借状态",
+  "section.libraries": "公共图书馆",
+  "section.addLibrary": "添加图书馆目录",
+  "section.goodreadsSource": "Goodreads 个人主页与书单",
+  "section.reminders": "自动同步与到期提醒",
+  "status.overdue": {
+    "other": "已逾期 %1 天"
+  },
+  "status.dueToday": "今日到期",
+  "status.dueTomorrow": "明日到期",
+  "status.dueInDays": {
+    "other": "%1 天后到期"
+  },
+  "status.pickupExpired": "取书已过期",
+  "status.pickupToday": "今日内取书",
+  "status.pickupTomorrow": "明日截止取书",
+  "status.pickupInDays": {
+    "other": "请在 %1 天内取书"
+  },
+  "status.ready": "可取书",
+  "status.inTransit": "调拨中",
+  "status.holdPosition": "排队第 %1 位",
+  "status.waiting": "排队中",
+  "status.renewalsCount": {
+    "other": "已续借 %1 次"
+  },
+  "status.availableCopies": {
+    "other": "%1 本可借"
+  },
+  "status.availableOnline": "在线可借",
+  "status.searching": "正在查询图书馆与 Libby...",
+  "status.noSearchResults": "未找到“%1”的相关馆藏。",
+  "status.waitCopies": {
+    "other": "%1 人排队（共 %2 本）"
+  },
+  "status.waitDays": {
+    "other": "预计等待 %1 天"
+  },
+  "status.updatedJustNow": "刚刚更新",
+  "status.updatedMinutes": {
+    "other": "%1 分钟前更新"
+  },
+  "status.updatedHours": {
+    "other": "%1 小时前更新"
+  },
+  "status.connected": "已连接",
+  "status.notConnected": "未连接",
+  "status.onShelfLoan": "已借阅",
+  "status.onShelfHold": "已预约",
+  "status.booksCached": {
+    "other": "已缓存 %1 本书"
+  },
+  "shelf.favorite": "收藏",
+  "shelf.currentlyReading": "在读",
+  "shelf.toRead": "想读",
+  "shelf.read": "读过",
+  "tooltip.header": "图书馆书架",
+  "tooltip.ready": {
+    "other": "%1 本可取书"
+  },
+  "tooltip.overdue": {
+    "other": "%1 本已逾期"
+  },
+  "tooltip.dueSoon": {
+    "other": "%1 本即将到期"
+  },
+  "tooltip.loans": {
+    "other": "%1 本借阅中"
+  },
+  "tooltip.holds": {
+    "other": "%1 本预约中"
+  },
+  "tooltip.allClear": "所有图书状态正常",
+  "tooltip.scanAvailability": "批量查询最多 10 本未读图书在各图书馆的可借状态",
+  "tooltip.renewDueSoon": {
+    "other": "一键续借已逾期或 %1 天内到期的可续借图书"
+  },
+  "empty.shelf": "请在「账户」中绑定借书卡，或点击下方手动记录图书到期日。",
+  "empty.discoverNoLibs": "请先在「账户」中添加至少一个图书馆后再搜索馆藏。",
+  "empty.libraries": "尚未添加图书馆。请在下方输入任意 BiblioCommons 或 Vega Discover 图书馆网址或标识（例如 seattle.bibliocommons.com、tpl 或 catalog.examplelibrary.org）。",
+  "empty.goodreads": "暂无 Goodreads 缓存书单，请在「账户」设置主页或导入 Goodreads CSV。",
+  "empty.topics": "添加你关注的阅读主题，一键在各图书馆查书。",
+  "placeholder.search": "搜索书名、作者或 ISBN...",
+  "placeholder.topic": "添加主题（如 distributed systems）",
+  "placeholder.cardNumber": "借书证号 / 条码",
+  "placeholder.pin": "PIN 密码",
+  "placeholder.branch": "默认取书分馆代码（可选）",
+  "placeholder.title": "书名",
+  "placeholder.author": "作者（可选）",
+  "placeholder.dueDate": "到期日 YYYY-MM-DD",
+  "placeholder.libraryInput": "图书馆网址或标识（如 seattle.bibliocommons.com 或 catalog.examplelibrary.org）",
+  "placeholder.libraryNameOpt": "显示名称（留空自动识别）",
+  "placeholder.overdriveKeyOpt": "Libby / OverDrive 标识（留空自动识别）",
+  "placeholder.goodreadsUser": "Goodreads 用户 ID 或主页链接",
+  "placeholder.goodreadsRss": "Goodreads 书架 RSS 链接（可选）",
+  "placeholder.csvPath": "goodreads_library_export.csv 文件路径",
+  "label.autoSync": "后台自动同步已连接账户",
+  "label.autoSyncHelp": "开启且已绑定至少一张借书卡时，将定期通过 HTTPS 同步已启用的图书馆账户（BiblioCommons 与 Vega Discover）及 Goodreads 书单。",
+  "label.notifications": "取书与还书桌面提醒",
+  "label.returnWarnDays": "还书提前提醒天数",
+  "label.pickupWarnDays": "取书提前提醒天数",
+  "label.syncInterval": "同步间隔（分钟）",
+  "label.itemKindLoan": "借阅",
+  "label.itemKindPickup": "取书",
+  "label.itemKindHold": "预约",
+  "label.formatPhysical": "纸质",
+  "label.formatLibby": "Libby",
+  "label.pickupBranch": "取书分馆",
+  "label.libraryInputHelp": "支持全球任意 BiblioCommons 或 Vega Discover 公共图书馆，将自动识别平台、馆名、取书分馆与 Libby 电子书库。",
+  "label.dismiss": "关闭提示",
+  "format.book": "图书",
+  "format.ebook": "电子书",
+  "format.audiobook": "有声书",
+  "format.audioCd": "有声 CD",
+  "format.largePrint": "大字版",
+  "format.graphicNovel": "图像小说",
+  "action.pauseHold": "暂停预约",
+  "action.resumeHold": "恢复预约",
+  "action.confirmCancel": "确认取消",
+  "action.keepHold": "保留",
+  "action.read": "阅读",
+  "action.listen": "收听",
+  "action.bump14d": "延期 +14天",
+  "action.checkList": "批量查可借",
+  "action.checkingList": "查询中...",
+  "action.openGoodreadsExport": "导出 CSV",
+  "action.importInAccounts": "去账户导入",
+  "action.moreByAuthor": "同作者图书",
+  "filter.all": "全部",
+  "filter.toBorrow": "待借书单",
+  "filter.onShelf": "已在书架",
+  "filter.favoritesReread": "收藏（重读）",
+  "filter.physical": "纸质",
+  "filter.ebook": "电子书",
+  "filter.audiobook": "有声书",
+  "filter.availableNow": "现可借 (%1)",
+  "empty.goodreadsUnread": "暂无未读 Goodreads 图书，请在「账户」导入想读书单 CSV 或 RSS。",
+  "empty.goodreadsAllOnShelf": "当前可见的 Goodreads 图书均已在你的书架上。",
+  "status.paused": "已暂停",
+  "status.pausedUntil": "暂停至 %1",
+  "status.queueMovedUp": "排队第 %1 位 (↑%2)",
+  "status.notRenewable": "不可续借",
+  "status.fineAmount": "欠费 %1",
+  "status.tripSummary": "%1 顺路可办：%2 待取 • %3 即将到期",
+  "status.availShort": "%1 本可借 • %2",
+  "status.libbyAvail": "Libby 可借",
+  "status.waitShort": "%1 人排队 • %2",
+  "label.pauseFor": "暂停此预约",
+  "label.toReadHint": "公开主页默认不显示 %1 本「想读」图书 —— 可在「%2」中填写 RSS 或导入 CSV 同步。",
+  "label.discoverToReadHint": "%1 本「想读」图书未公开 —— 可在 Goodreads 将 to-read 设为 Featured，或在「账户」导入 CSV / RSS。"
+}
