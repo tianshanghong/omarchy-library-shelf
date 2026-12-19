@@ -273,7 +273,8 @@ Panel {
       lib.nowMs = nowMs
       lib.refresh()
       if (lib.loaded && lib.goodreadsBooks.length === 0
-          && (lib.effectivePrefs.goodreadsUser !== "" || lib.effectivePrefs.goodreadsRss !== ""))
+          && lib.goodreadsError === ""
+          && lib.effectivePrefs.goodreadsUser !== "")
         lib.syncGoodreads()
       Qt.callLater(function() {
         if (loadedRoot && loadedRoot.keyCatcher) loadedRoot.keyCatcher.forceActiveFocus()
@@ -1782,7 +1783,6 @@ Panel {
 
                 RowLayout {
                   visible: lib.effectivePrefs.goodreadsUser !== ""
-                    && lib.effectivePrefs.goodreadsRss === ""
                     && lib.goodreadsToReadCount > 0
                     && !goodreadsSection.meta.hasToRead
                   width: parent.width
@@ -1813,7 +1813,6 @@ Panel {
                     horizontalPadding: Style.spacing.md
                     verticalPadding: Style.spacing.xxs
                     onClicked: {
-                      root.showGoodreadsAdvanced = true
                       root.switchTab("accounts")
                       Qt.callLater(function() {
                         if (loadedRoot && loadedRoot.panelFlick && accountsGoodreadsBox) {
@@ -2249,6 +2248,7 @@ Panel {
 
                 RowLayout {
                   width: parent.width
+                  spacing: Style.spacing.sm
                   PanelSectionHeader {
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
@@ -2265,74 +2265,6 @@ Panel {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                   }
-                }
-
-                Row {
-                  width: parent.width
-                  spacing: Style.spacing.sm
-
-                  TextField {
-                    id: grUserInput
-                    width: parent.width - grSaveBtn.implicitWidth - grSyncBtn.implicitWidth - Style.spacing.sm * 2
-                    text: lib.effectivePrefs.goodreadsUser
-                    placeholderText: strings.t("placeholder.goodreadsUser")
-                    foreground: root.foreground
-                    accent: root.accent
-                    onActiveFocusChanged: root.trackFocus(activeFocus)
-                    onAccepted: {
-                      lib.updatePrefs({ goodreadsUser: grUserInput.text, goodreadsRss: grRssInput.text })
-                      keyCatcher.forceActiveFocus()
-                    }
-                  }
-
-                  Button {
-                    id: grSaveBtn
-                    text: strings.t("action.save")
-                    bordered: false
-                    background: Style.normalFillFor(root.foreground, root.accent)
-                    foreground: root.foreground
-                    accent: root.accent
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.bodySmall
-                    onClicked: {
-                      lib.updatePrefs({ goodreadsUser: grUserInput.text, goodreadsRss: grRssInput.text })
-                      keyCatcher.forceActiveFocus()
-                    }
-                  }
-
-                  PanelActionButton {
-                    id: grSyncBtn
-                    iconText: "󰑐"
-                    tooltipText: Model.neutralizeMarkup(strings.t("action.syncGoodreads"), 80)
-                    foreground: root.foreground
-                    hoverColor: root.foreground
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.bodySmall
-                    anchors.verticalCenter: parent.verticalCenter
-                    enabled: !lib.busyAction
-                    onClicked: lib.syncGoodreads()
-                  }
-                }
-
-                RowLayout {
-                  visible: lib.effectivePrefs.goodreadsUser !== ""
-                    && lib.effectivePrefs.goodreadsRss === ""
-                    && lib.goodreadsToReadCount > 0
-                  width: parent.width
-                  spacing: Style.spacing.sm
-
-                  PlainText {
-                    Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
-                    text: strings.t("label.toReadHint")
-                      .arg(Commons.I18n.formatNumber(lib.goodreadsToReadCount))
-                      .arg(strings.t("action.advancedImport"))
-                    color: root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
-                  }
-
                   Button {
                     Layout.alignment: Qt.AlignVCenter
                     iconText: "󰏌"
@@ -2350,8 +2282,53 @@ Panel {
                   }
                 }
 
+                Row {
+                  width: parent.width
+                  spacing: Style.spacing.sm
+                  TextField {
+                    id: csvPathInput
+                    width: parent.width - importCsvBtn.implicitWidth - Style.spacing.sm
+                    placeholderText: strings.t("placeholder.csvPath")
+                    foreground: root.foreground
+                    accent: root.accent
+                    onActiveFocusChanged: root.trackFocus(activeFocus)
+                    onAccepted: {
+                      lib.importGoodreadsCsv(csvPathInput.text)
+                      keyCatcher.forceActiveFocus()
+                    }
+                  }
+                  Button {
+                    id: importCsvBtn
+                    text: strings.t("action.importCsv")
+                    bordered: false
+                    background: Style.normalFillFor(root.foreground, root.accent)
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    onClicked: {
+                      lib.importGoodreadsCsv(csvPathInput.text)
+                      keyCatcher.forceActiveFocus()
+                    }
+                  }
+                }
+
+                PlainText {
+                  visible: lib.goodreadsError !== ""
+                    || (lib.effectivePrefs.goodreadsUser !== "" && lib.goodreadsToReadCount > 0)
+                  width: parent.width
+                  text: lib.goodreadsError !== ""
+                    ? lib.goodreadsError
+                    : strings.t("label.toReadHint")
+                      .arg(Commons.I18n.formatNumber(lib.goodreadsToReadCount))
+                  color: lib.goodreadsError !== "" ? root.urgent : root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
                 Button {
-                  iconText: root.showGoodreadsAdvanced ? "󰅀" : "󰅂"
+                  iconText: (root.showGoodreadsAdvanced || lib.goodreadsError !== "") ? "󰅀" : "󰅂"
                   text: strings.t("action.advancedImport")
                   bordered: false
                   background: "transparent"
@@ -2365,46 +2342,51 @@ Panel {
                   onClicked: root.showGoodreadsAdvanced = !root.showGoodreadsAdvanced
                 }
 
-                Column {
-                  visible: root.showGoodreadsAdvanced
+                Row {
+                  visible: root.showGoodreadsAdvanced || lib.goodreadsError !== ""
                   width: parent.width
                   spacing: Style.spacing.sm
 
                   TextField {
-                    id: grRssInput
-                    width: parent.width
-                    text: lib.effectivePrefs.goodreadsRss
-                    placeholderText: strings.t("placeholder.goodreadsRss")
+                    id: grUserInput
+                    width: parent.width - grSaveBtn.implicitWidth - grSyncBtn.implicitWidth - Style.spacing.sm * 2
+                    text: lib.effectivePrefs.goodreadsUser
+                    placeholderText: strings.t("placeholder.goodreadsUser")
                     foreground: root.foreground
                     accent: root.accent
                     onActiveFocusChanged: root.trackFocus(activeFocus)
+                    onAccepted: {
+                      lib.updatePrefs({ goodreadsUser: grUserInput.text, goodreadsRss: "" })
+                      keyCatcher.forceActiveFocus()
+                    }
                   }
 
-                  Row {
-                    width: parent.width
-                    spacing: Style.spacing.sm
-                    TextField {
-                      id: csvPathInput
-                      width: parent.width - importCsvBtn.implicitWidth - Style.spacing.sm
-                      placeholderText: strings.t("placeholder.csvPath")
-                      foreground: root.foreground
-                      accent: root.accent
-                      onActiveFocusChanged: root.trackFocus(activeFocus)
+                  Button {
+                    id: grSaveBtn
+                    text: strings.t("action.save")
+                    bordered: false
+                    background: Style.normalFillFor(root.foreground, root.accent)
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    onClicked: {
+                      lib.updatePrefs({ goodreadsUser: grUserInput.text, goodreadsRss: "" })
+                      keyCatcher.forceActiveFocus()
                     }
-                    Button {
-                      id: importCsvBtn
-                      text: strings.t("action.importCsv")
-                      bordered: false
-                      background: Style.normalFillFor(root.foreground, root.accent)
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      fontSize: Style.font.bodySmall
-                      onClicked: {
-                        lib.importGoodreadsCsv(csvPathInput.text)
-                        keyCatcher.forceActiveFocus()
-                      }
-                    }
+                  }
+
+                  PanelActionButton {
+                    id: grSyncBtn
+                    iconText: "󰑐"
+                    tooltipText: Model.neutralizeMarkup(strings.t("action.syncGoodreads"), 80)
+                    foreground: root.foreground
+                    hoverColor: root.foreground
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.bodySmall
+                    anchors.verticalCenter: parent.verticalCenter
+                    enabled: !lib.busyAction
+                    onClicked: lib.syncGoodreads()
                   }
                 }
               }

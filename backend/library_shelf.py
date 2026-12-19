@@ -55,6 +55,8 @@ MAX_TOPICS = 50
 MAX_LIBRARIES = 20
 MAX_SEARCH_RESULTS = 40
 MAX_REDIRECTS = 4
+GOODREADS_SYNC_INTERVAL_SECONDS = 24 * 3600
+GOODREADS_WAF_COOLDOWN_HOURS = 72
 
 SLUG_RE = re.compile(r"^[a-z0-9-]{2,32}$")
 GOODREADS_USER_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
@@ -315,6 +317,8 @@ def default_state() -> dict:
         "prefs": dict(DEFAULT_PREFS),
         "lastSync": "",
         "lastGoodreadsSync": "",
+        "goodreadsError": "",
+        "goodreadsBlockedUntil": "",
         "lastError": "",
         "notified": {},
     }
@@ -366,7 +370,7 @@ def load_state() -> dict:
                 merged_prefs[k] = v
         base["prefs"] = merged_prefs
 
-    for key in ("lastSync", "lastGoodreadsSync", "lastError"):
+    for key in ("lastSync", "lastGoodreadsSync", "goodreadsError", "goodreadsBlockedUntil", "lastError"):
         if isinstance(data.get(key), str):
             base[key] = data[key]
 
@@ -1458,6 +1462,39 @@ class BiblioCommonsClient:
         ]
         return {"renewed": success_count, "failed": len(failures), "messages": msgs}
 
+    @staticmethod
+    def _parse_json_safe(resp: HttpResponse) -> object:
+        try:
+            return resp.json() if resp.content else {}
+        except ValueError:
+            return {}
+
+    @staticmethod
+    def _extract_bc_failure(body: object) -> tuple[bool, str]:
+        """Return (has_failure, readable_message) from a BiblioCommons Gateway JSON payload."""
+        if not isinstance(body, dict):
+            return False, ""
+        failures = body.get("failures") or []
+        if isinstance(failures, list) and failures:
+            first = failures[0]
+            msg = ""
+            if isinstance(first, dict):
+                nested = first.get("error") if isinstance(first.get("error"), dict) else {}
+                msg = neutralize_markup(
+                    first.get("message") or first.get("reason") or nested.get("message") or "",
+                    140,
+                )
+            elif isinstance(first, str):
+                msg = neutralize_markup(first, 140)
+            return True, msg
+        err = body.get("error")
+        if isinstance(err, dict):
+            msg = neutralize_markup(err.get("message") or err.get("reason") or "", 140)
+            return bool(err), msg
+        if isinstance(err, str) and err.strip():
+            return True, neutralize_markup(err, 140)
+        return False, ""
+
     def place_hold(
         self,
         session: HttpSession,
@@ -1469,8 +1506,11 @@ class BiblioCommonsClient:
     ) -> dict:
         """Place a hold on a BiblioCommons record."""
         slug = validate_slug(slug)
+        mat_type = material_type.upper()
+        if mat_type == "PHYSICAL" and not branch_id:
+            raise ValueError(f"Select a pickup branch for {slug} in Accounts first")
         mat_params: dict[str, object] = {"errorMessageLocale": "en-US"}
-        if branch_id and material_type.upper() == "PHYSICAL":
+        if branch_id and mat_type == "PHYSICAL":
             mat_params["branchId"] = branch_id
         resp = safe_request(
             session,
@@ -1478,22 +1518,19 @@ class BiblioCommonsClient:
             f"https://gateway.bibliocommons.com/v2/libraries/{slug}/holds",
             json_body={
                 "metadataId": metadata_id,
-                "materialType": material_type.upper(),
+                "materialType": mat_type,
                 "accountId": account_id,
                 "enableSingleClickHolds": False,
                 "materialParams": mat_params,
             },
         )
+        body = self._parse_json_safe(resp)
+        has_fail, fail_msg = self._extract_bc_failure(body)
         if resp.status_code not in (200, 201):
-            msg = ""
-            try:
-                err = resp.json().get("error") or {}
-                msg = neutralize_markup(err.get("message") or "", 140)
-            except ValueError:
-                pass
-            raise ValueError(msg or f"Hold request failed at {slug} (HTTP {resp.status_code})")
-        body = resp.json() if resp.content else {}
-        holds = (body.get("entities") or {}).get("holds") or {}
+            raise ValueError(fail_msg or f"Hold request failed at {slug} (HTTP {resp.status_code})")
+        if has_fail:
+            raise ValueError(fail_msg or f"Unable to place hold at {slug}")
+        holds = (body.get("entities") or {}).get("holds") or {} if isinstance(body, dict) else {}
         first = next(iter(holds.values()), {}) if isinstance(holds, dict) else {}
         pos = int(first.get("holdsPosition") or 0) if isinstance(first, dict) else 0
         return {"ok": True, "position": pos}
@@ -1518,8 +1555,12 @@ class BiblioCommonsClient:
                 "metadataIds": [metadata_id] if metadata_id else [],
             },
         )
+        body = self._parse_json_safe(resp)
+        has_fail, fail_msg = self._extract_bc_failure(body)
         if resp.status_code not in (200, 204):
-            raise ValueError(f"Cancel hold failed at {slug} (HTTP {resp.status_code})")
+            raise ValueError(fail_msg or f"Cancel hold failed at {slug} (HTTP {resp.status_code})")
+        if has_fail:
+            raise ValueError(fail_msg or f"Unable to cancel hold at {slug}")
         return {"ok": True}
 
     def update_hold_suspension(
@@ -1552,15 +1593,12 @@ class BiblioCommonsClient:
                 "suspended": susp_payload,
             },
         )
+        body = self._parse_json_safe(resp)
+        has_fail, fail_msg = self._extract_bc_failure(body)
         if resp.status_code not in (200, 201):
-            raise ValueError(f"Hold update failed at {slug} (HTTP {resp.status_code})")
-        body = resp.json() if resp.content else {}
-        failures = body.get("failures") or []
-        if failures:
-            msg = ""
-            if isinstance(failures[0], dict):
-                msg = neutralize_markup(failures[0].get("message") or failures[0].get("reason") or "", 140)
-            raise ValueError(msg or f"Unable to update hold at {slug}")
+            raise ValueError(fail_msg or f"Hold update failed at {slug} (HTTP {resp.status_code})")
+        if has_fail:
+            raise ValueError(fail_msg or f"Unable to update hold at {slug}")
         return {"ok": True, "suspended": suspended, "endDate": clean_end}
 
     def search_catalog(self, lib: dict, query: str, limit: int = 3) -> list[dict]:
@@ -3134,6 +3172,20 @@ def _build_search_query(title: str, author: str) -> str:
     return short
 
 
+class GoodreadsWafError(ValueError):
+    """Raised when Goodreads returns an anti-bot WAF challenge (e.g., HTTP 202)."""
+
+
+def _is_goodreads_waf_response(resp: HttpResponse) -> bool:
+    if resp.status_code == 202:
+        return True
+    headers = getattr(resp, "headers", None) or {}
+    for k, v in headers.items():
+        if str(k).lower() == "x-amzn-waf-action" and str(v).strip():
+            return True
+    return False
+
+
 class GoodreadsClient:
     """Fetch reading lists from Goodreads public profiles, RSS feeds, or CSV exports."""
 
@@ -3151,6 +3203,10 @@ class GoodreadsClient:
             extra_hosts={"www.goodreads.com"},
             headers={"Accept": "text/html,application/xhtml+xml"},
         )
+        if _is_goodreads_waf_response(resp):
+            raise GoodreadsWafError(
+                "Goodreads profile blocked by anti-bot challenge (HTTP 202); import your Goodreads CSV instead"
+            )
         if resp.status_code != 200:
             raise ValueError(f"Goodreads profile returned HTTP {resp.status_code}")
         parser = _GoodreadsProfileParser()
@@ -3175,6 +3231,12 @@ class GoodreadsClient:
             extra_hosts={"www.goodreads.com"},
             headers={"Accept": "application/rss+xml, application/xml, text/xml"},
         )
+        if _is_goodreads_waf_response(resp):
+            raise GoodreadsWafError(
+                "Goodreads RSS blocked by anti-bot challenge (HTTP 202); import your Goodreads CSV instead"
+            )
+        if resp.status_code == 404:
+            raise ValueError("Goodreads retired RSS feeds (HTTP 404); import your Goodreads CSV instead")
         if resp.status_code != 200:
             raise ValueError(f"Goodreads RSS returned HTTP {resp.status_code}")
         root = ET.fromstring(resp.content)
@@ -3566,12 +3628,132 @@ def public_status_payload(state: dict, extra: dict | None = None) -> dict:
         "prefs": state.get("prefs") or dict(DEFAULT_PREFS),
         "lastSync": state.get("lastSync") or "",
         "lastGoodreadsSync": state.get("lastGoodreadsSync") or "",
+        "goodreadsError": state.get("goodreadsError") or "",
         "lastError": state.get("lastError") or "",
         "summary": compute_summary(state),
     }
     if extra:
         payload.update(extra)
     return payload
+
+
+def _login_connected_library(
+    state: dict,
+    slug: str,
+    *,
+    bc_client: BiblioCommonsClient,
+    vega_client: VegaClient,
+) -> tuple[dict, str, HttpSession, object]:
+    """Resolve library config, load keyring credentials, and authenticate."""
+    lib = _find_library(state, slug)
+    provider = library_provider(lib)
+    creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
+    if not creds:
+        raise ValueError(f"Connect your {lib['shortName']} card in Accounts first")
+    prov, sess, auth_ctx = _login_library(
+        lib, creds["username"], creds["pin"], bc_client=bc_client, vega_client=vega_client
+    )
+    return lib, prov, sess, auth_ctx
+
+
+def _clear_library_error(state: dict, slug: str) -> None:
+    """Drop persisted sync errors for `slug` once an operation on that library succeeds."""
+    cur = str(state.get("lastError") or "").strip()
+    if not cur:
+        return
+    prefix = f"{slug}:"
+    remaining = [p.strip() for p in cur.split(";") if p.strip() and not p.strip().startswith(prefix)]
+    state["lastError"] = "; ".join(remaining[:3])
+
+
+def _refresh_library_loans_in_state(
+    state: dict,
+    prov: str,
+    sess: HttpSession,
+    lib: dict,
+    auth_ctx: object,
+    *,
+    bc_client: BiblioCommonsClient,
+    vega_client: VegaClient,
+) -> None:
+    """Replace only `lib`'s loans in state after a scoped checkout mutation."""
+    slug = lib["slug"]
+    updated = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc_client, vega_client=vega_client)
+    combined = updated + [l for l in (state.get("loans") or []) if l.get("library") != slug]
+    state["loans"] = combined[:MAX_ITEMS]
+
+
+def _refresh_library_holds_in_state(
+    state: dict,
+    prov: str,
+    sess: HttpSession,
+    lib: dict,
+    auth_ctx: object,
+    *,
+    bc_client: BiblioCommonsClient,
+    vega_client: VegaClient,
+) -> None:
+    """Replace only `lib`'s holds in state and recompute hold queue deltas."""
+    slug = lib["slug"]
+    prev_holds = list(state.get("holds") or [])
+    updated = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc_client, vega_client=vega_client)
+    combined = updated + [h for h in prev_holds if h.get("library") != slug]
+    _apply_hold_position_deltas(prev_holds, combined)
+    state["holds"] = combined[:MAX_ITEMS]
+
+
+def _sync_goodreads(
+    state: dict,
+    gr_client: GoodreadsClient,
+    *,
+    explicit: bool = False,
+) -> tuple[bool, str]:
+    """Sync Goodreads using RSS-first priority, honoring WAF cooldown unless explicitly triggered."""
+    prefs = state.get("prefs") or {}
+    rss_url = str(prefs.get("goodreadsRss") or "").strip()
+    user_slug = str(prefs.get("goodreadsUser") or "").strip()
+    if not rss_url and not user_slug:
+        state["goodreadsError"] = ""
+        state["goodreadsBlockedUntil"] = ""
+        return (False, "Import a Goodreads CSV or add a profile ID first") if explicit else (True, "")
+
+    now_utc = datetime.now(timezone.utc)
+    blocked_until = str(state.get("goodreadsBlockedUntil") or "").strip()
+    if not explicit and blocked_until:
+        try:
+            blocked_dt = datetime.strptime(blocked_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            if now_utc < blocked_dt:
+                return False, str(state.get("goodreadsError") or "")
+        except ValueError:
+            pass
+
+    csv_books = [b for b in (state.get("goodreadsBooks") or []) if str(b.get("id", "")).startswith("gr-csv:")]
+    try:
+        fetched_books: list[dict] = []
+        if rss_url:
+            # Prefer RSS feed over scraping HTML profile when both are configured.
+            fetched_books = gr_client.fetch_rss(rss_url)
+        elif user_slug:
+            fetched_books, to_read_count = gr_client.fetch_public_profile_with_meta(user_slug)
+            state["goodreadsToReadCount"] = to_read_count
+        if fetched_books:
+            state["goodreadsBooks"] = _dedupe_goodreads(fetched_books + csv_books)
+        state["lastGoodreadsSync"] = now_utc_iso()
+        state["goodreadsError"] = ""
+        state["goodreadsBlockedUntil"] = ""
+        return True, ""
+    except GoodreadsWafError as exc:
+        msg = neutralize_markup(exc, 180)
+        state["goodreadsError"] = msg
+        state["goodreadsBlockedUntil"] = (now_utc + timedelta(hours=GOODREADS_WAF_COOLDOWN_HOURS)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        return False, msg
+    except Exception as exc:
+        prefix = "Goodreads RSS" if rss_url else "Goodreads"
+        msg = f"{prefix}: {neutralize_markup(exc, 140)}"
+        state["goodreadsError"] = msg
+        return False, msg
 
 
 def _login_library(
@@ -3693,37 +3875,20 @@ def cmd_sync(
 
     # Sync Goodreads on first run, explicit refresh, or >6h staleness
     prefs = state.get("prefs") or {}
-    should_sync_gr = force_goodreads or not state.get("goodreadsBooks")
-    if not should_sync_gr and state.get("lastGoodreadsSync"):
+    has_gr_source = bool(str(prefs.get("goodreadsRss") or "").strip() or str(prefs.get("goodreadsUser") or "").strip())
+    should_sync_gr = force_goodreads or (has_gr_source and (not state.get("goodreadsBooks") or not state.get("lastGoodreadsSync")))
+    if not should_sync_gr and has_gr_source:
         try:
             last_dt = datetime.strptime(state["lastGoodreadsSync"], "%Y-%m-%dT%H:%M:%SZ").replace(
                 tzinfo=timezone.utc
             )
-            if (datetime.now(timezone.utc) - last_dt).total_seconds() >= 6 * 3600:
+            if (datetime.now(timezone.utc) - last_dt).total_seconds() >= GOODREADS_SYNC_INTERVAL_SECONDS:
                 should_sync_gr = True
         except ValueError:
             should_sync_gr = True
 
     if should_sync_gr:
-        rss_url = str(prefs.get("goodreadsRss") or "").strip()
-        user_slug = str(prefs.get("goodreadsUser") or "").strip()
-        rss_books: list[dict] = []
-        profile_books: list[dict] = []
-        if rss_url:
-            try:
-                rss_books = gr.fetch_rss(rss_url)
-            except Exception as exc:
-                errors.append(f"Goodreads RSS: {neutralize_markup(exc, 120)}")
-        if user_slug:
-            try:
-                profile_books, to_read_count = gr.fetch_public_profile_with_meta(user_slug)
-                state["goodreadsToReadCount"] = to_read_count
-            except Exception as exc:
-                errors.append(f"Goodreads: {neutralize_markup(exc, 120)}")
-        if rss_books or profile_books:
-            csv_books = [b for b in (state.get("goodreadsBooks") or []) if str(b.get("id", "")).startswith("gr-csv:")]
-            state["goodreadsBooks"] = _dedupe_goodreads(rss_books + profile_books + csv_books)
-            state["lastGoodreadsSync"] = now_utc_iso()
+        _sync_goodreads(state, gr, explicit=force_goodreads)
 
     state["lastSync"] = now_utc_iso()
     state["lastError"] = "; ".join(errors[:3]) if errors else ""
@@ -4072,6 +4237,7 @@ def main(argv: list[str] | None = None) -> int:
     p_m_bump.add_argument("--days", type=int, default=14)
 
     sub.add_parser("update-prefs")
+    sub.add_parser("clear-error")
 
     args = parser.parse_args(argv)
     state = load_state()
@@ -4084,27 +4250,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(public_status_payload(state), ensure_ascii=False))
             return 0
 
+        if args.cmd == "clear-error":
+            state["lastError"] = ""
+            save_state(state)
+            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+            return 0
+
         if args.cmd == "sync":
             out = cmd_sync(state, notify=args.notify, force_goodreads=args.force_goodreads, bc_client=bc, vega_client=vg, gr_client=gr)
             print(json.dumps(out, ensure_ascii=False))
             return 0
 
         if args.cmd == "renew":
-            lib = _find_library(state, args.library)
-            provider = library_provider(lib)
-            creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
-            if not creds:
-                raise ValueError(f"Connect your {lib['shortName']} card first")
-            prov, sess, auth_ctx = _login_library(
-                lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+            lib, prov, sess, auth_ctx = _login_connected_library(
+                state, args.library, bc_client=bc, vega_client=vg
             )
             if prov == "vega":
                 res = vg.renew_checkouts(sess, lib, auth_ctx, [args.checkout_id])  # type: ignore[arg-type]
             else:
                 res = bc.renew_checkouts(sess, lib["slug"], str(auth_ctx), [args.checkout_id])
-            state["loans"] = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg) + [
-                l for l in state.get("loans", []) if l.get("library") != lib["slug"]
-            ]
+            _refresh_library_loans_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+            _clear_library_error(state, lib["slug"])
             save_state(state)
             msg = f"Renewed {res['renewed']} item" if res["renewed"] else ("; ".join(res["messages"]) or "Not eligible to renew")
             print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": res["renewed"] > 0}), ensure_ascii=False))
@@ -4149,60 +4315,49 @@ def main(argv: list[str] | None = None) -> int:
                     res = bc.renew_checkouts(sess, slug, str(auth_ctx), cids)
                 total_renewed += res["renewed"]
                 msgs.extend(res["messages"])
-            out = cmd_sync(state, bc_client=bc, vega_client=vg, gr_client=gr)
-            out["actionMessage"] = f"Renewed {total_renewed} item(s)" + (f" ({'; '.join(msgs[:2])})" if msgs else "")
-            out["actionOk"] = total_renewed > 0 or not msgs
-            print(json.dumps(out, ensure_ascii=False))
+                _refresh_library_loans_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+                _clear_library_error(state, slug)
+            save_state(state)
+            msg = f"Renewed {total_renewed} item(s)" + (f" ({'; '.join(msgs[:2])})" if msgs else "")
+            ok = total_renewed > 0 or not msgs
+            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
             return 0
 
         if args.cmd == "place-hold":
-            lib = _find_library(state, args.library)
-            provider = library_provider(lib)
-            creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
-            if not creds:
-                raise ValueError(f"Connect your {lib['shortName']} card in Accounts first")
-            prov, sess, auth_ctx = _login_library(
-                lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+            lib, prov, sess, auth_ctx = _login_connected_library(
+                state, args.library, bc_client=bc, vega_client=vg
             )
             branch = args.branch or lib.get("defaultBranch") or ""
             if prov == "vega":
                 res = vg.place_hold(sess, lib, auth_ctx, args.metadata_id, args.material_type, branch)  # type: ignore[arg-type]
             else:
                 res = bc.place_hold(sess, lib["slug"], str(auth_ctx), args.metadata_id, args.material_type, branch)
-            out = cmd_sync(state, bc_client=bc, vega_client=vg, gr_client=gr)
+            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+            _clear_library_error(state, lib["slug"])
+            save_state(state)
             pos = res.get("position", 0)
-            out["actionMessage"] = f"Hold placed at {lib['shortName']}" + (f" (Queue #{pos})" if pos > 0 else "")
-            out["actionOk"] = True
-            print(json.dumps(out, ensure_ascii=False))
+            msg = f"Hold placed at {lib['shortName']}" + (f" (Queue #{pos})" if pos > 0 else "")
+            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "cancel-hold":
-            lib = _find_library(state, args.library)
-            provider = library_provider(lib)
-            creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
-            if not creds:
-                raise ValueError(f"Connect your {lib['shortName']} card first")
-            prov, sess, auth_ctx = _login_library(
-                lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+            lib, prov, sess, auth_ctx = _login_connected_library(
+                state, args.library, bc_client=bc, vega_client=vg
             )
             if prov == "vega":
                 vg.cancel_hold(sess, lib, auth_ctx, args.hold_id, args.metadata_id)  # type: ignore[arg-type]
             else:
                 bc.cancel_hold(sess, lib["slug"], str(auth_ctx), args.hold_id, args.metadata_id)
-            out = cmd_sync(state, bc_client=bc, vega_client=vg, gr_client=gr)
-            out["actionMessage"] = f"Cancelled hold at {lib['shortName']}"
-            out["actionOk"] = True
-            print(json.dumps(out, ensure_ascii=False))
+            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+            _clear_library_error(state, lib["slug"])
+            save_state(state)
+            msg = f"Cancelled hold at {lib['shortName']}"
+            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "suspend-hold":
-            lib = _find_library(state, args.library)
-            provider = library_provider(lib)
-            creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
-            if not creds:
-                raise ValueError(f"Connect your {lib['shortName']} card first")
-            prov, sess, auth_ctx = _login_library(
-                lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+            lib, prov, sess, auth_ctx = _login_connected_library(
+                state, args.library, bc_client=bc, vega_client=vg
             )
             suspended = not args.resume
             end_date = args.until.strip()
@@ -4213,13 +4368,8 @@ def main(argv: list[str] | None = None) -> int:
                 res = vg.update_hold_suspension(sess, lib, auth_ctx, args.hold_id, suspended, end_date)  # type: ignore[arg-type]
             else:
                 res = bc.update_hold_suspension(sess, lib["slug"], str(auth_ctx), args.hold_id, suspended, end_date)
-            prev_holds = list(state.get("holds") or [])
-            updated_lib_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            combined_holds = updated_lib_holds + [
-                h for h in prev_holds if h.get("library") != lib["slug"]
-            ]
-            _apply_hold_position_deltas(prev_holds, combined_holds)
-            state["holds"] = combined_holds[:MAX_ITEMS]
+            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+            _clear_library_error(state, lib["slug"])
             save_state(state)
             if suspended:
                 msg = f"Paused hold until {res['endDate']}" if res.get("endDate") else f"Paused hold at {lib['shortName']}"
@@ -4238,10 +4388,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "goodreads-sync":
-            out = cmd_sync(state, force_goodreads=True, bc_client=bc, vega_client=vg, gr_client=gr)
-            out["actionMessage"] = f"Loaded {len(state.get('goodreadsBooks') or [])} Goodreads books"
-            out["actionOk"] = True
-            print(json.dumps(out, ensure_ascii=False))
+            ok, err = _sync_goodreads(state, gr, explicit=True)
+            save_state(state)
+            msg = f"Loaded {len(state.get('goodreadsBooks') or [])} Goodreads books" if ok else (err or "Goodreads sync failed")
+            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
             return 0
 
         if args.cmd == "goodreads-import":
@@ -4249,6 +4399,8 @@ def main(argv: list[str] | None = None) -> int:
             profile_books = [b for b in (state.get("goodreadsBooks") or []) if not str(b.get("id", "")).startswith("gr-csv:")]
             state["goodreadsBooks"] = _dedupe_goodreads(imported + profile_books)
             state["lastGoodreadsSync"] = now_utc_iso()
+            state["goodreadsError"] = ""
+            state["goodreadsBlockedUntil"] = ""
             save_state(state)
             print(
                 json.dumps(
@@ -4534,6 +4686,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "update-prefs":
             data = _read_stdin_json()
             prefs = state.setdefault("prefs", dict(DEFAULT_PREFS))
+            prev_user = str(prefs.get("goodreadsUser") or "")
+            prev_rss = str(prefs.get("goodreadsRss") or "")
             if "goodreadsUser" in data:
                 val = str(data["goodreadsUser"] or "").strip()
                 prefs["goodreadsUser"] = validate_goodreads_user(val) if val else ""
@@ -4546,6 +4700,13 @@ def main(argv: list[str] | None = None) -> int:
                     prefs["goodreadsRss"] = safe_rss
                 else:
                     prefs["goodreadsRss"] = ""
+            if (
+                str(prefs.get("goodreadsUser") or "") != prev_user
+                or str(prefs.get("goodreadsRss") or "") != prev_rss
+                or (not prefs.get("goodreadsUser") and not prefs.get("goodreadsRss"))
+            ):
+                state["goodreadsError"] = ""
+                state["goodreadsBlockedUntil"] = ""
             if "returnWarnDays" in data:
                 prefs["returnWarnDays"] = max(1, min(14, int(data["returnWarnDays"])))
             if "pickupWarnDays" in data:

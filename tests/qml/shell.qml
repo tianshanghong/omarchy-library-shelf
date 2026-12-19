@@ -206,10 +206,12 @@ ShellRoot {
         },
         researchTopics: ["Distributed Systems"],
         prefs: { goodreadsUser: "123456-reader", goodreadsRss: "", returnWarnDays: 3, pickupWarnDays: 2, autoSync: true, syncIntervalMinutes: 60, notificationsEnabled: true },
-        lastSync: new Date().toISOString()
+        lastSync: new Date().toISOString(),
+        goodreadsError: "<b>Goodreads</b> profile blocked (HTTP 202)"
       }
 
       check("applyStatus accepts snapshot", svc.applyStatus(JSON.stringify(snapshot)), true)
+      check("goodreadsError neutralizes markup and stays separate from lastError", svc.goodreadsError + "|" + svc.lastError, "Goodreads profile blocked (HTTP 202)|")
       check("urgentCount includes ready hold + due soon loan", barPanel.urgentCount, 2)
       check("urgencyLevel is critical when due <= 1 day", barPanel.urgencyLevel, "critical")
       check("loan title in model is neutralized", svc.loans[0].title, "Designing Data-Intensive Applications")
@@ -282,6 +284,13 @@ ShellRoot {
       check("clearSearch resets query and results", svc.searchQuery + ":" + svc.searchResults.length, ":0")
       barPanel.switchTab("accounts")
       check("switchTab switches to accounts", barPanel.activeTab, "accounts")
+      svc.applyStatus(JSON.stringify({ ok: false, error: "Place hold failed: pickup branch missing" }))
+      check("failed action flashes actionIsError without setting lastError", svc.actionIsError + ":" + svc.actionMessage + ":" + svc.lastError, "true:Place hold failed: pickup branch missing:")
+      svc.lastError = "seattle: stale error"
+      svc.dismissNotice()
+      check("dismissNotice clears actionMessage, lastError, and actionIsError", svc.actionMessage + ":" + svc.lastError + ":" + svc.actionIsError, "::false")
+      svc.flash("Held at SPL", false)
+      check("success flash clears actionIsError", svc.actionIsError + ":" + svc.actionMessage, "false:Held at SPL")
       barPanel.trackFocus(true)
       check("anyInputFocused true when tracked", barPanel.anyInputFocused, true)
       barPanel.trackFocus(false)

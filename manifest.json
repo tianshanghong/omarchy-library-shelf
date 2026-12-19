@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "wwang.library-shelf",
   "name": "Library Shelf",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "wwang",
   "license": "MIT",
-  "description": "Track public library checkouts, holds, pickup and return due dates, renewals, Libby availability, Goodreads shelves, and reading topics for BiblioCommons and Vega Discover libraries.",
+  "description": "Public library bar widget for Omarchy: track checkouts, hold pickup deadlines, queue positions, renewals, and Libby availability across BiblioCommons and Vega Discover.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Library Shelf",
-    "description": "Public library loans, holds, renewals, Libby & Goodreads discovery.",
+    "description": "Public library loans, hold pickups, renewals, and cross-library Libby search.",
     "category": "Info",
     "aliases": [
       "library",

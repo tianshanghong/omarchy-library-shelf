@@ -35,6 +35,7 @@ Item {
 
   property string lastSync: ""
   property string lastGoodreadsSync: ""
+  property string goodreadsError: ""
   property string lastError: ""
 
   property string searchQuery: ""
@@ -68,26 +69,41 @@ Item {
     return JSON.stringify(a) === JSON.stringify(b)
   }
 
+  function _clearActionFeedback() {
+    if (actionIsError) {
+      actionMessage = ""
+      actionIsError = false
+      flashTimer.stop()
+    }
+  }
+
   function flash(message, isError) {
-    var clean = Model.neutralizeMarkup(message, 140)
+    var clean = Model.neutralizeMarkup(message, 180)
     if (!clean) return
     actionMessage = clean
     actionIsError = isError === true
-    flashTimer.restart()
+    if (actionIsError) {
+      flashTimer.stop()
+    } else {
+      flashTimer.restart()
+    }
   }
 
   function dismissNotice() {
+    var hadPersistedError = lastError !== ""
     actionMessage = ""
     lastError = ""
     actionIsError = false
     flashTimer.stop()
+    if (hadPersistedError) {
+      enqueueAction(["clear-error"])
+    }
   }
 
   function applyStatus(raw) {
     var parsed = Model.parseStatus(raw)
     if (!parsed.ok) {
       if (parsed.error) {
-        lastError = parsed.error
         flash(parsed.error, true)
       }
       return false
@@ -103,6 +119,7 @@ Item {
     if (!_same(prefs, parsed.prefs)) prefs = parsed.prefs
     lastSync = parsed.lastSync
     lastGoodreadsSync = parsed.lastGoodreadsSync
+    goodreadsError = parsed.goodreadsError || ""
     lastError = parsed.lastError
     if (parsed.actionMessage) flash(parsed.actionMessage, !parsed.actionOk)
     return true
@@ -121,7 +138,6 @@ Item {
   function applyProcessOutput(stdoutText, stderrText, exitCode) {
     if (String(stdoutText || "").trim() === "" && exitCode !== 0) {
       var err = Model.neutralizeMarkup(stderrText || ("Backend exited with code " + exitCode), 180)
-      lastError = err
       flash(err, true)
       return false
     }
@@ -163,6 +179,7 @@ Item {
   function sync(notify, forceGoodreads) {
     if (pluginDir === "") return
     if (syncProcess.running) return
+    if (!notify) _clearActionFeedback()
     syncing = true
     var cmd = ["python3", "-B", helperPath, "sync"]
     if (notify) cmd.push("--notify")
@@ -338,6 +355,7 @@ Item {
 
   function enqueueAction(args) {
     if (pluginDir === "") return
+    if (!args || args[0] !== "clear-error") _clearActionFeedback()
     _actionQueue = _actionQueue.concat([args])
     _updateBusy()
     _nextAction()
@@ -354,6 +372,7 @@ Item {
 
   function enqueueStdin(subcmd, obj) {
     if (pluginDir === "") return
+    _clearActionFeedback()
     _stdinQueue = _stdinQueue.concat([{ subcmd: subcmd, payload: JSON.stringify(obj) }])
     _updateBusy()
     _nextStdin()

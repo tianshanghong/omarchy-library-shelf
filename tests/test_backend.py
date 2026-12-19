@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import os
@@ -879,8 +879,10 @@ class ReaderFeaturesTests(unittest.TestCase):
               <link>https://www.goodreads.com/book/show/22</link>
               <user_rating>0</user_rating>
             </item></channel></rss>"""
+            seen_urls = []
 
             def handler(method, url, kwargs):
+                seen_urls.append(url)
                 if "/review/list_rss/" in url:
                     return FakeResponse(200, text=rss_xml)
                 return FakeResponse(200, text=html_doc)
@@ -894,8 +896,20 @@ class ReaderFeaturesTests(unittest.TestCase):
                     out = ls.cmd_sync(state, force_goodreads=True, gr_client=gr)
                 titles = [b["title"] for b in out["goodreadsBooks"]]
                 self.assertIn("TBR RSS Book", titles)
-                self.assertIn("Fav Book", titles)
-                self.assertEqual(out["goodreadsToReadCount"], 260)
+                # RSS-first priority avoids hitting WAF-protected HTML profile when RSS is set
+                self.assertNotIn("Fav Book", titles)
+                self.assertFalse(any("/user/show/" in u for u in seen_urls))
+                self.assertEqual(out["goodreadsError"], "")
+
+                # When RSS is cleared, profile scraping loads featured books and to-read count
+                state["prefs"]["goodreadsRss"] = ""
+                seen_urls.clear()
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    out2 = ls.cmd_sync(state, force_goodreads=True, gr_client=gr)
+                titles2 = [b["title"] for b in out2["goodreadsBooks"]]
+                self.assertIn("Fav Book", titles2)
+                self.assertEqual(out2["goodreadsToReadCount"], 260)
+                self.assertTrue(any("/user/show/999-reader" in u for u in seen_urls))
             finally:
                 if old_xdg is None:
                     os.environ.pop("XDG_DATA_HOME", None)
@@ -1580,6 +1594,240 @@ class VegaDiscoverTests(unittest.TestCase):
                 self.assertEqual(rc2, 0)
                 self.assertEqual(renewed_ids, [])
                 self.assertIn("No due-soon loans eligible to renew", out2.getvalue())
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_bibliocommons_place_and_cancel_hold_check_failures_and_branch(self):
+        client = BiblioCommonsWithFake(lambda m, u, k: FakeResponse(200, {}))
+        with self.assertRaises(ValueError) as err_branch:
+            client.place_hold(client.session_factory(), "metro", "ACC1", "S173C999", "PHYSICAL", "")
+        self.assertIn("pickup branch", str(err_branch.exception).lower())
+
+        fail_client = BiblioCommonsWithFake(
+            lambda m, u, k: FakeResponse(200, {"failures": [{"message": "Title is not eligible for hold"}]})
+        )
+        with self.assertRaises(ValueError) as err_place:
+            fail_client.place_hold(fail_client.session_factory(), "metro", "ACC1", "S173C999", "PHYSICAL", "CEN")
+        self.assertIn("Title is not eligible for hold", str(err_place.exception))
+
+        cancel_fail_200 = BiblioCommonsWithFake(
+            lambda m, u, k: FakeResponse(200, {"failures": [{"reason": "Hold cannot be cancelled"}]})
+        )
+        with self.assertRaises(ValueError) as err_cancel_200:
+            cancel_fail_200.cancel_hold(cancel_fail_200.session_factory(), "metro", "ACC1", "h1", "S173C999")
+        self.assertIn("Hold cannot be cancelled", str(err_cancel_200.exception))
+
+        cancel_fail_400 = BiblioCommonsWithFake(
+            lambda m, u, k: FakeResponse(400, {"error": {"message": "Hold already removed"}})
+        )
+        with self.assertRaises(ValueError) as err_cancel_400:
+            cancel_fail_400.cancel_hold(cancel_fail_400.session_factory(), "metro", "ACC1", "h1", "S173C999")
+        self.assertIn("Hold already removed", str(err_cancel_400.exception))
+
+    def test_scoped_hold_and_renew_actions_never_sync_goodreads_or_other_libraries(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            seen_slugs = []
+
+            class ScopedBC:
+                def login(self, slug, user, pin):
+                    seen_slugs.append(slug)
+                    if slug != "seattle":
+                        raise AssertionError(f"Should not touch {slug}")
+                    return object(), "ACC1"
+
+                def place_hold(self, sess, slug, acc_id, metadata_id, material_type="PHYSICAL", branch_id=""):
+                    return {"ok": True, "position": 3}
+
+                def cancel_hold(self, sess, slug, acc_id, hold_id, metadata_id=""):
+                    return {"ok": True}
+
+                def renew_checkouts(self, sess, slug, acc_id, cids):
+                    return {"renewed": len(cids), "failed": 0, "messages": []}
+
+                def fetch_holds(self, sess, slug, lib_name, acc_id):
+                    return [{"id": f"{slug}:hold:h1", "holdId": "h1", "library": slug, "title": "The Payoff", "status": "NOT_YET_AVAILABLE", "holdsPosition": 3}]
+
+                def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                    return []
+
+            class BombGoodreads:
+                def fetch_public_profile_with_meta(self, user_slug):
+                    raise AssertionError("Scoped action must not hit Goodreads")
+
+                def fetch_rss(self, rss_url):
+                    raise AssertionError("Scoped action must not hit Goodreads")
+
+            try:
+                today = date.today()
+                seed = ls.default_state()
+                seed["prefs"]["goodreadsUser"] = "999-reader"
+                seed["lastError"] = "seattle: stale timeout; sfpl: card expired"
+                seed["libraries"] = [
+                    {"slug": "seattle", "name": "SPL", "shortName": "SPL", "defaultBranch": "CEN", "enabled": True},
+                    {"slug": "sfpl", "name": "SFPL", "shortName": "SFPL", "defaultBranch": "X", "enabled": True},
+                ]
+                seed["holds"] = [
+                    {"id": "sfpl:hold:sf1", "holdId": "sf1", "library": "sfpl", "title": "SF Book", "status": "NOT_YET_AVAILABLE", "holdsPosition": 5}
+                ]
+                seed["loans"] = [
+                    {"id": "seattle:checkout:c1", "checkoutId": "c1", "library": "seattle", "title": "Due Soon", "dueDate": (today + timedelta(days=1)).isoformat(), "canRenew": True}
+                ]
+                ls.save_state(seed)
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", return_value=json.dumps({"username": "123", "pin": "456"})),
+                    patch.object(ls, "BiblioCommonsClient", return_value=ScopedBC()),
+                    patch.object(ls, "GoodreadsClient", return_value=BombGoodreads()),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_place,
+                ):
+                    rc = ls.main(["place-hold", "--library=seattle", "--metadata-id=S30C99", "--material-type=PHYSICAL"])
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_place.getvalue())
+                self.assertTrue(payload["actionOk"])
+                self.assertIn("Queue #3", payload["actionMessage"])
+                self.assertEqual(payload["lastError"], "sfpl: card expired")
+                self.assertEqual(sorted(h["library"] for h in payload["holds"]), ["seattle", "sfpl"])
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", return_value=json.dumps({"username": "123", "pin": "456"})),
+                    patch.object(ls, "BiblioCommonsClient", return_value=ScopedBC()),
+                    patch.object(ls, "GoodreadsClient", return_value=BombGoodreads()),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_cancel,
+                ):
+                    rc2 = ls.main(["cancel-hold", "--library=seattle", "--hold-id=h1", "--metadata-id=S30C99"])
+                self.assertEqual(rc2, 0)
+                self.assertTrue(json.loads(out_cancel.getvalue())["actionOk"])
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", return_value=json.dumps({"username": "123", "pin": "456"})),
+                    patch.object(ls, "BiblioCommonsClient", return_value=ScopedBC()),
+                    patch.object(ls, "GoodreadsClient", return_value=BombGoodreads()),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_renew,
+                ):
+                    rc3 = ls.main(["renew-all"])
+                self.assertEqual(rc3, 0)
+                self.assertTrue(json.loads(out_renew.getvalue())["actionOk"])
+                self.assertEqual(set(seen_slugs), {"seattle"})
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_goodreads_waf_202_isolates_error_sets_cooldown_and_clears_on_actions(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            calls = []
+
+            def waf_handler(method, url, kwargs):
+                calls.append(url)
+                return FakeResponse(202, headers={"x-amzn-waf-action": "challenge"}, text="")
+
+            try:
+                state = ls.default_state()
+                state["prefs"]["goodreadsUser"] = "999-reader"
+                state["goodreadsBooks"] = [
+                    {"id": "gr-csv:1", "title": "Saved CSV Book", "author": "Author", "shelf": "to-read", "rating": 0, "url": "", "searchQuery": "Saved CSV Book"}
+                ]
+                gr_waf = ls.GoodreadsClient(session_factory=lambda: FakeSession(waf_handler))
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    out = ls.cmd_sync(state, force_goodreads=False, gr_client=gr_waf)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(out["lastError"], "")
+                self.assertIn("202", out["goodreadsError"])
+                self.assertTrue(state["goodreadsBlockedUntil"])
+                self.assertEqual(out["goodreadsBooks"][0]["id"], "gr-csv:1")
+
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    out2 = ls.cmd_sync(state, force_goodreads=False, gr_client=gr_waf)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(out2["lastError"], "")
+                self.assertIn("202", out2["goodreadsError"])
+
+                # Explicit goodreads-sync retries despite cooldown and returns actionOk: False on 202
+                ls.save_state(state)
+                with (
+                    patch.object(ls, "GoodreadsClient", return_value=gr_waf),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_explicit,
+                ):
+                    rc = ls.main(["goodreads-sync"])
+                self.assertEqual(rc, 0)
+                explicit_payload = json.loads(out_explicit.getvalue())
+                self.assertFalse(explicit_payload["actionOk"])
+                self.assertIn("202", explicit_payload["actionMessage"])
+                self.assertEqual(explicit_payload["lastError"], "")
+
+                # clear-error wipes persisted lastError cleanly
+                st_err = ls.load_state()
+                st_err["lastError"] = "sfpl: timeout"
+                ls.save_state(st_err)
+                with patch("sys.stdout", new_callable=io.StringIO) as out_clr:
+                    rc_clr = ls.main(["clear-error"])
+                self.assertEqual(rc_clr, 0)
+                self.assertEqual(json.loads(out_clr.getvalue())["lastError"], "")
+
+                # update-prefs changing Goodreads source clears goodreadsError & cooldown
+                prefs_payload = json.dumps({"goodreadsRss": "https://www.goodreads.com/review/list_rss/999?shelf=to-read"})
+                with (
+                    patch("sys.stdin", io.StringIO(prefs_payload)),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_prefs,
+                ):
+                    rc_prefs = ls.main(["update-prefs"])
+                self.assertEqual(rc_prefs, 0)
+                prefs_out = json.loads(out_prefs.getvalue())
+                self.assertEqual(prefs_out["goodreadsError"], "")
+                self.assertEqual(ls.load_state()["goodreadsBlockedUntil"], "")
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_goodreads_refresh_interval_is_24h_and_rss_404_explains_retirement(self):
+        self.assertEqual(ls.GOODREADS_SYNC_INTERVAL_SECONDS, 24 * 3600)
+        self.assertEqual(ls.GOODREADS_WAF_COOLDOWN_HOURS, 72)
+
+        gr_404 = ls.GoodreadsClient(session_factory=lambda: FakeSession(lambda m, u, k: FakeResponse(404, text="Not Found")))
+        with self.assertRaises(ValueError) as err_rss:
+            gr_404.fetch_rss("https://www.goodreads.com/review/list_rss/999?shelf=to-read")
+        self.assertIn("retired RSS", str(err_rss.exception))
+        self.assertIn("CSV", str(err_rss.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            profile_calls = []
+
+            def profile_handler(method, url, kwargs):
+                profile_calls.append(url)
+                return FakeResponse(200, text='<div id="currently_reading"><a href="/book/show/11"><img alt="Deep Work by Cal Newport" /></a></div>')
+
+            try:
+                now_utc = datetime.now(timezone.utc)
+                state = ls.default_state()
+                state["prefs"]["goodreadsUser"] = "999-reader"
+                state["goodreadsBooks"] = [
+                    {"id": "gr:1", "title": "Cached Book", "author": "Author", "shelf": "to-read", "rating": 0, "url": "", "searchQuery": "Cached Book"}
+                ]
+                gr_ok = ls.GoodreadsClient(session_factory=lambda: FakeSession(profile_handler))
+
+                # 12h old Goodreads sync must be skipped under the 24h refresh interval
+                state["lastGoodreadsSync"] = (now_utc - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    ls.cmd_sync(state, force_goodreads=False, gr_client=gr_ok)
+                self.assertEqual(len(profile_calls), 0)
+
+                # 25h old Goodreads sync refreshes cleanly
+                state["lastGoodreadsSync"] = (now_utc - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    ls.cmd_sync(state, force_goodreads=False, gr_client=gr_ok)
+                self.assertEqual(len(profile_calls), 1)
             finally:
                 if old_xdg is None:
                     os.environ.pop("XDG_DATA_HOME", None)

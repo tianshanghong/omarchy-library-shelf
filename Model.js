@@ -340,8 +340,9 @@ function parseStatus(raw) {
     prefs: prefs,
     lastSync: String(data.lastSync || ""),
     lastGoodreadsSync: String(data.lastGoodreadsSync || ""),
+    goodreadsError: neutralizeMarkup(data.goodreadsError || "", 180),
     lastError: neutralizeMarkup(data.lastError || "", 180),
-    actionMessage: neutralizeMarkup(data.actionMessage || "", 140),
+    actionMessage: neutralizeMarkup(data.actionMessage || "", 180),
     actionOk: data.actionOk !== false
   }
 }

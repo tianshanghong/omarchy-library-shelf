@@ -1,15 +1,19 @@
 # Library Shelf (`wwang.library-shelf`)
 
-An Omarchy shell bar widget and popup panel for tracking public library checkouts, hold pickup deadlines, queue positions, one-click renewals, Libby/OverDrive digital availability, Goodreads reading lists, and reading topics.
+Public library bar widget and popup panel for Omarchy: track checkouts, hold pickup deadlines, queue positions, renewals, and Libby availability with zero extra dependencies.
+
+[Omarchy Plugins](https://plugins.omarchy.org/plugin.html?id=wwang.library-shelf) · [Notes](https://wwang.tech/writing/library-shelf/)
 
 ![Library Shelf preview](preview.png)
+
+*Left: active pickups, due-soon renewals, consolidated library trip alerts, and hold queue changes. Right: live availability across multiple libraries, Libby wait times, and reading topics.*
 
 ## Features
 
 - **Any BiblioCommons or Vega Discover Library Worldwide**: Add any `*.bibliocommons.com` or Vega Discover (`*.iiivega.com` or custom library catalog domain) library by URL or subdomain slug (for example `seattle.bibliocommons.com`, `tpl`, or `catalog.examplelibrary.org`). Platform, display name, pickup branches, and OverDrive/Libby catalog keys are detected automatically.
-- **Loans, Pickups & Holds**: Tracks active loans, hold pickup deadlines (`pickupByDate`), hold queue positions, single-item `Renew`, batch `Renew due soon`, `Place hold`, and `Cancel` hold.
-- **Cross-Library & Libby Discovery**: Search across all added libraries and their OverDrive/Libby catalogs concurrently, or click a Goodreads pick or custom reading topic chip to check copies and wait times.
-- **Goodreads Integration**: Sync visible Featured (`to-read` / `currently-reading`) and Currently Reading shelves from a public Goodreads profile ID/URL, fetch a Goodreads shelf RSS feed, or import a `goodreads_library_export.csv` file.
+- **Loans, Pickups & Trip Alerts**: Tracks active checkouts, hold pickup deadlines (`pickupByDate`), hold queue positions and movement (`Queue #4 (↑3)`), and same-library trip summaries (`1 ready · 1 due soon`), with single-item `Renew`, batch `Renew due soon`, `Place hold`, and `Cancel` hold.
+- **Cross-Library & Libby Discovery**: Search across all added libraries and their OverDrive/Libby catalogs concurrently to compare physical copies, call numbers, and digital wait times, or click a Goodreads pick or custom reading topic chip.
+- **Goodreads Integration**: Import a `goodreads_library_export.csv` export (recommended), or optionally sync visible Featured and Currently Reading shelves from a public Goodreads profile ID/URL.
 - **Manual / Libby Quick Track**: Add manual due-date or pickup reminders with `+7d`, `+14d`, and `+21d` shortcuts.
 - **Desktop Due-Date Reminders**: Deduplicated notifications via `omarchy-notification-send` for holds ready for pickup and upcoming/overdue returns.
 
