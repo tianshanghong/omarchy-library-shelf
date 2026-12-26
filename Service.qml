@@ -33,6 +33,7 @@ Item {
     notificationsEnabled: true
   })
 
+  property int stateRevision: 0
   property string lastSync: ""
   property string lastGoodreadsSync: ""
   property string goodreadsError: ""
@@ -90,13 +91,13 @@ Item {
   }
 
   function dismissNotice() {
-    var hadPersistedError = lastError !== ""
+    var prevPersistedError = lastError
     actionMessage = ""
     lastError = ""
     actionIsError = false
     flashTimer.stop()
-    if (hadPersistedError) {
-      enqueueAction(["clear-error"])
+    if (prevPersistedError !== "") {
+      enqueueAction(["clear-error", "--expected=" + prevPersistedError])
     }
   }
 
@@ -108,6 +109,11 @@ Item {
       }
       return false
     }
+    if (parsed.stateRevision > 0 && root.stateRevision > 0 && parsed.stateRevision < root.stateRevision) {
+      if (parsed.actionMessage) flash(parsed.actionMessage, !parsed.actionOk)
+      return true
+    }
+    if (parsed.stateRevision > 0) root.stateRevision = parsed.stateRevision
     loaded = true
     if (!_same(libraries, parsed.libraries)) libraries = parsed.libraries
     if (!_same(loans, parsed.loans)) loans = parsed.loans
@@ -344,47 +350,44 @@ Item {
 
   // ---- Internal process orchestration --------------------------------------
 
-  property var _actionQueue: []
-  property var _stdinQueue: []
+  property var _mutQueue: []
+  property bool _mutInFlight: false
   property string _stdinPayload: ""
   property string _pendingSearch: ""
 
   function _updateBusy() {
-    busyAction = actionProcess.running || _actionQueue.length > 0 || stdinProcess.running || _stdinQueue.length > 0
+    busyAction = _mutInFlight || actionProcess.running || stdinProcess.running || _mutQueue.length > 0
   }
 
   function enqueueAction(args) {
     if (pluginDir === "") return
     if (!args || args[0] !== "clear-error") _clearActionFeedback()
-    _actionQueue = _actionQueue.concat([args])
+    _mutQueue = _mutQueue.concat([{ kind: "argv", args: args }])
     _updateBusy()
-    _nextAction()
-  }
-
-  function _nextAction() {
-    if (actionProcess.running || _actionQueue.length === 0) return
-    var next = _actionQueue[0]
-    _actionQueue = _actionQueue.slice(1)
-    actionProcess.command = ["python3", "-B", helperPath].concat(next)
-    actionProcess.running = true
-    _updateBusy()
+    _pumpMutations()
   }
 
   function enqueueStdin(subcmd, obj) {
     if (pluginDir === "") return
     _clearActionFeedback()
-    _stdinQueue = _stdinQueue.concat([{ subcmd: subcmd, payload: JSON.stringify(obj) }])
+    _mutQueue = _mutQueue.concat([{ kind: "stdin", subcmd: subcmd, payload: JSON.stringify(obj) }])
     _updateBusy()
-    _nextStdin()
+    _pumpMutations()
   }
 
-  function _nextStdin() {
-    if (stdinProcess.running || _stdinQueue.length === 0) return
-    var item = _stdinQueue[0]
-    _stdinQueue = _stdinQueue.slice(1)
-    _stdinPayload = item.payload
-    stdinProcess.command = ["python3", "-B", helperPath, item.subcmd]
-    stdinProcess.running = true
+  function _pumpMutations() {
+    if (_mutInFlight || actionProcess.running || stdinProcess.running || _mutQueue.length === 0) return
+    var next = _mutQueue[0]
+    _mutQueue = _mutQueue.slice(1)
+    _mutInFlight = true
+    if (next.kind === "stdin") {
+      _stdinPayload = next.payload
+      stdinProcess.command = ["python3", "-B", helperPath, next.subcmd]
+      stdinProcess.running = true
+    } else {
+      actionProcess.command = ["python3", "-B", helperPath].concat(next.args)
+      actionProcess.running = true
+    }
     _updateBusy()
   }
 
@@ -461,9 +464,10 @@ Item {
     stdout: StdioCollector { id: actionStdout; waitForEnd: true }
     stderr: StdioCollector { id: actionStderr; waitForEnd: true }
     onExited: function(code) {
+      root._mutInFlight = false
       root.applyProcessOutput(actionStdout.text, actionStderr.text, code)
       root._updateBusy()
-      root._nextAction()
+      root._pumpMutations()
     }
   }
 
@@ -477,9 +481,10 @@ Item {
       root._stdinPayload = ""
     }
     onExited: function(code) {
+      root._mutInFlight = false
       root.applyProcessOutput(stdinStdout.text, stdinStderr.text, code)
       root._updateBusy()
-      root._nextStdin()
+      root._pumpMutations()
     }
   }
 }

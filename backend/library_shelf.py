@@ -15,8 +15,11 @@ import argparse
 import base64
 import collections.abc
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
+import copy
 import csv
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import hashlib
 from html import unescape
 from html.parser import HTMLParser
@@ -306,6 +309,7 @@ def default_state() -> dict:
     """Create clean initial state for a fresh marketplace installation."""
     return {
         "version": 1,
+        "stateRevision": 0,
         "libraries": [],
         "loans": [],
         "holds": [],
@@ -370,6 +374,10 @@ def load_state() -> dict:
                 merged_prefs[k] = v
         base["prefs"] = merged_prefs
 
+    raw_rev = data.get("stateRevision")
+    if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0:
+        base["stateRevision"] = raw_rev
+
     for key in ("lastSync", "lastGoodreadsSync", "goodreadsError", "goodreadsBlockedUntil", "lastError"):
         if isinstance(data.get(key), str):
             base[key] = data[key]
@@ -402,6 +410,53 @@ def save_state(state: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def state_lock_path() -> Path:
+    """Return path to the inter-process state lock file."""
+    return state_dir_path() / ".state.lock"
+
+
+@contextlib.contextmanager
+def state_lock():
+    """Serialize state.json read-modify-write transactions across processes."""
+    directory = state_dir_path()
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    lock_path = state_lock_path()
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def commit_state_update(mutate_fn, *, fallback_state: dict | None = None) -> dict:
+    """Reload freshest state under lock, apply field-scoped mutate_fn, bump stateRevision, and persist atomically."""
+    with state_lock():
+        if state_file_path().is_file():
+            fresh = load_state()
+        elif fallback_state is not None:
+            fresh = copy.deepcopy(fallback_state)
+        else:
+            fresh = default_state()
+        result = mutate_fn(fresh)
+        if result is False:
+            if fallback_state is not None:
+                fallback_state.clear()
+                fallback_state.update(fresh)
+            return fresh
+        fresh["stateRevision"] = int(fresh.get("stateRevision") or 0) + 1
+        save_state(fresh)
+        if fallback_state is not None:
+            fallback_state.clear()
+            fallback_state.update(fresh)
+        return fresh
 
 
 class HttpError(Exception):
@@ -3617,6 +3672,7 @@ def public_status_payload(state: dict, extra: dict | None = None) -> dict:
 
     payload = {
         "ok": True,
+        "stateRevision": int(state.get("stateRevision") or 0),
         "libraries": libraries_out,
         "loans": state.get("loans") or [],
         "holds": state.get("holds") or [],
@@ -3666,40 +3722,154 @@ def _clear_library_error(state: dict, slug: str) -> None:
     state["lastError"] = "; ".join(remaining[:3])
 
 
-def _refresh_library_loans_in_state(
-    state: dict,
-    prov: str,
-    sess: HttpSession,
-    lib: dict,
-    auth_ctx: object,
-    *,
-    bc_client: BiblioCommonsClient,
-    vega_client: VegaClient,
-) -> None:
-    """Replace only `lib`'s loans in state after a scoped checkout mutation."""
-    slug = lib["slug"]
-    updated = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc_client, vega_client=vega_client)
-    combined = updated + [l for l in (state.get("loans") or []) if l.get("library") != slug]
-    state["loans"] = combined[:MAX_ITEMS]
+def _merge_library_loans(fresh: dict, slug: str, updated_loans: list[dict]) -> None:
+    """Replace only `slug`'s loans in fresh state if `slug` is still configured."""
+    if not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
+        return
+    combined = updated_loans + [l for l in (fresh.get("loans") or []) if l.get("library") != slug]
+    fresh["loans"] = combined[:MAX_ITEMS]
 
 
-def _refresh_library_holds_in_state(
-    state: dict,
-    prov: str,
-    sess: HttpSession,
-    lib: dict,
-    auth_ctx: object,
-    *,
-    bc_client: BiblioCommonsClient,
-    vega_client: VegaClient,
-) -> None:
-    """Replace only `lib`'s holds in state and recompute hold queue deltas."""
-    slug = lib["slug"]
-    prev_holds = list(state.get("holds") or [])
-    updated = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc_client, vega_client=vega_client)
-    combined = updated + [h for h in prev_holds if h.get("library") != slug]
+def _merge_library_holds(fresh: dict, slug: str, updated_holds: list[dict]) -> None:
+    """Replace only `slug`'s holds in fresh state and recompute queue deltas."""
+    if not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
+        return
+    prev_holds = list(fresh.get("holds") or [])
+    combined = updated_holds + [h for h in prev_holds if h.get("library") != slug]
     _apply_hold_position_deltas(prev_holds, combined)
-    state["holds"] = combined[:MAX_ITEMS]
+    fresh["holds"] = combined[:MAX_ITEMS]
+
+
+def _fetch_goodreads_delta(
+    state: dict,
+    gr_client: GoodreadsClient,
+    *,
+    explicit: bool = False,
+) -> dict:
+    """Fetch Goodreads updates outside the state lock without mutating disk state."""
+    prefs = state.get("prefs") or {}
+    rss_url = str(prefs.get("goodreadsRss") or "").strip()
+    user_slug = str(prefs.get("goodreadsUser") or "").strip()
+    source = (rss_url, user_slug)
+    if not rss_url and not user_slug:
+        return {
+            "ran": False,
+            "ok": not explicit,
+            "error": "Import a Goodreads CSV or add a profile ID first" if explicit else "",
+            "source": source,
+            "fetched_books": [],
+            "to_read_count": None,
+            "blocked_until": "",
+            "clear_source_error": True,
+        }
+
+    now_utc = datetime.now(timezone.utc)
+    blocked_until = str(state.get("goodreadsBlockedUntil") or "").strip()
+    if not explicit and blocked_until:
+        try:
+            blocked_dt = datetime.strptime(blocked_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            if now_utc < blocked_dt:
+                return {
+                    "ran": False,
+                    "ok": False,
+                    "error": str(state.get("goodreadsError") or ""),
+                    "source": source,
+                    "fetched_books": [],
+                    "to_read_count": None,
+                    "blocked_until": blocked_until,
+                    "clear_source_error": False,
+                }
+        except ValueError:
+            pass
+
+    try:
+        fetched_books: list[dict] = []
+        to_read_count: int | None = None
+        if rss_url:
+            # Prefer RSS feed over scraping HTML profile when both are configured.
+            fetched_books = gr_client.fetch_rss(rss_url)
+        elif user_slug:
+            fetched_books, to_read_count = gr_client.fetch_public_profile_with_meta(user_slug)
+        return {
+            "ran": True,
+            "ok": True,
+            "error": "",
+            "source": source,
+            "fetched_books": fetched_books,
+            "to_read_count": to_read_count,
+            "blocked_until": "",
+            "clear_source_error": False,
+        }
+    except GoodreadsWafError as exc:
+        return {
+            "ran": True,
+            "ok": False,
+            "error": neutralize_markup(exc, 180),
+            "source": source,
+            "fetched_books": [],
+            "to_read_count": None,
+            "blocked_until": (now_utc + timedelta(hours=GOODREADS_WAF_COOLDOWN_HOURS)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "clear_source_error": False,
+        }
+    except Exception as exc:
+        prefix = "Goodreads RSS" if rss_url else "Goodreads"
+        return {
+            "ran": True,
+            "ok": False,
+            "error": f"{prefix}: {neutralize_markup(exc, 140)}",
+            "source": source,
+            "fetched_books": [],
+            "to_read_count": None,
+            "blocked_until": "",
+            "clear_source_error": False,
+        }
+
+
+def _apply_goodreads_delta(fresh: dict, delta: dict, *, concurrent_write: bool = False) -> bool:
+    """Merge a fetched Goodreads delta into fresh state; return False if no state change occurred."""
+    if delta.get("clear_source_error"):
+        fresh_prefs = fresh.get("prefs") or {}
+        if str(fresh_prefs.get("goodreadsRss") or "").strip() or str(fresh_prefs.get("goodreadsUser") or "").strip():
+            return False
+        if not fresh.get("goodreadsError") and not fresh.get("goodreadsBlockedUntil"):
+            return False
+        fresh["goodreadsError"] = ""
+        fresh["goodreadsBlockedUntil"] = ""
+        return True
+
+    if not delta.get("ran"):
+        return False
+
+    if concurrent_write:
+        fresh_prefs = fresh.get("prefs") or {}
+        fresh_source = (
+            str(fresh_prefs.get("goodreadsRss") or "").strip(),
+            str(fresh_prefs.get("goodreadsUser") or "").strip(),
+        )
+        if fresh_source != delta.get("source"):
+            return False
+
+    if delta.get("ok"):
+        fetched_books = delta.get("fetched_books") or []
+        if delta.get("to_read_count") is not None:
+            fresh["goodreadsToReadCount"] = int(delta["to_read_count"])
+        if fetched_books:
+            csv_books = [
+                b for b in (fresh.get("goodreadsBooks") or [])
+                if str(b.get("id", "")).startswith("gr-csv:")
+            ]
+            fresh["goodreadsBooks"] = _dedupe_goodreads(fetched_books + csv_books)
+        fresh["lastGoodreadsSync"] = now_utc_iso()
+        fresh["goodreadsError"] = ""
+        fresh["goodreadsBlockedUntil"] = ""
+        return True
+
+    fresh["goodreadsError"] = str(delta.get("error") or "")
+    if delta.get("blocked_until"):
+        fresh["goodreadsBlockedUntil"] = str(delta["blocked_until"])
+    return True
 
 
 def _sync_goodreads(
@@ -3709,51 +3879,9 @@ def _sync_goodreads(
     explicit: bool = False,
 ) -> tuple[bool, str]:
     """Sync Goodreads using RSS-first priority, honoring WAF cooldown unless explicitly triggered."""
-    prefs = state.get("prefs") or {}
-    rss_url = str(prefs.get("goodreadsRss") or "").strip()
-    user_slug = str(prefs.get("goodreadsUser") or "").strip()
-    if not rss_url and not user_slug:
-        state["goodreadsError"] = ""
-        state["goodreadsBlockedUntil"] = ""
-        return (False, "Import a Goodreads CSV or add a profile ID first") if explicit else (True, "")
-
-    now_utc = datetime.now(timezone.utc)
-    blocked_until = str(state.get("goodreadsBlockedUntil") or "").strip()
-    if not explicit and blocked_until:
-        try:
-            blocked_dt = datetime.strptime(blocked_until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            if now_utc < blocked_dt:
-                return False, str(state.get("goodreadsError") or "")
-        except ValueError:
-            pass
-
-    csv_books = [b for b in (state.get("goodreadsBooks") or []) if str(b.get("id", "")).startswith("gr-csv:")]
-    try:
-        fetched_books: list[dict] = []
-        if rss_url:
-            # Prefer RSS feed over scraping HTML profile when both are configured.
-            fetched_books = gr_client.fetch_rss(rss_url)
-        elif user_slug:
-            fetched_books, to_read_count = gr_client.fetch_public_profile_with_meta(user_slug)
-            state["goodreadsToReadCount"] = to_read_count
-        if fetched_books:
-            state["goodreadsBooks"] = _dedupe_goodreads(fetched_books + csv_books)
-        state["lastGoodreadsSync"] = now_utc_iso()
-        state["goodreadsError"] = ""
-        state["goodreadsBlockedUntil"] = ""
-        return True, ""
-    except GoodreadsWafError as exc:
-        msg = neutralize_markup(exc, 180)
-        state["goodreadsError"] = msg
-        state["goodreadsBlockedUntil"] = (now_utc + timedelta(hours=GOODREADS_WAF_COOLDOWN_HOURS)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-        return False, msg
-    except Exception as exc:
-        prefix = "Goodreads RSS" if rss_url else "Goodreads"
-        msg = f"{prefix}: {neutralize_markup(exc, 140)}"
-        state["goodreadsError"] = msg
-        return False, msg
+    delta = _fetch_goodreads_delta(state, gr_client, explicit=explicit)
+    _apply_goodreads_delta(state, delta, concurrent_write=False)
+    return bool(delta.get("ok")), str(delta.get("error") or "")
 
 
 def _login_library(
@@ -3817,30 +3945,32 @@ def cmd_sync(
     vg = vega_client or VegaClient()
     gr = gr_client or GoodreadsClient()
 
-    new_loans: list[dict] = []
-    new_holds: list[dict] = []
-    errors: list[str] = []
+    start_revision = int(state.get("stateRevision") or 0)
+    fetched_loans_by_slug: dict[str, list[dict]] = {}
+    fetched_holds_by_slug: dict[str, list[dict]] = {}
+    errors_by_slug: dict[str, str] = {}
+    synced_slugs: set[str] = set()
     synced_any_lib = False
 
-    def sync_one(lib: dict) -> tuple[str, list[dict], list[dict], str]:
+    def sync_one(lib: dict) -> tuple[str, bool, list[dict], list[dict], str]:
         slug = lib["slug"]
         provider = library_provider(lib)
         creds = KeyringStore.get_credentials(slug, provider=provider)
         if not creds:
-            return slug, [], [], ""
+            return slug, False, [], [], ""
         try:
             prov, sess, auth_ctx = _login_library(
                 lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
             )
             loans = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
             holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            return slug, loans, holds, ""
+            return slug, True, loans, holds, ""
         except PermissionError as exc:
             if str(exc) == "captcha_required":
-                return slug, [], [], f"{slug}: CAPTCHA required; sign in via browser"
-            return slug, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
+                return slug, True, [], [], f"{slug}: CAPTCHA required; sign in via browser"
+            return slug, True, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
         except Exception as exc:
-            return slug, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
+            return slug, True, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
 
     enabled_connected = [
         lib
@@ -3852,28 +3982,17 @@ def cmd_sync(
         with ThreadPoolExecutor(max_workers=min(4, len(enabled_connected))) as pool:
             futs = [pool.submit(sync_one, lib) for lib in enabled_connected]
             for fut in as_completed(futs):
-                _slug, loans, holds, err = fut.result()
+                slug, did_sync, loans, holds, err = fut.result()
+                if not did_sync:
+                    continue
+                synced_slugs.add(slug)
                 if err:
-                    errors.append(err)
+                    errors_by_slug[slug] = err
                 else:
-                    new_loans.extend(loans)
-                    new_holds.extend(holds)
+                    fetched_loans_by_slug[slug] = loans
+                    fetched_holds_by_slug[slug] = holds
 
-        # Preserve prior synced items for a library that errored transiently
-        errored_slugs = {e.split(":", 1)[0] for e in errors}
-        for prev in state.get("loans") or []:
-            if prev.get("library") in errored_slugs:
-                new_loans.append(prev)
-        for prev in state.get("holds") or []:
-            if prev.get("library") in errored_slugs:
-                new_holds.append(prev)
-
-        prev_holds = list(state.get("holds") or [])
-        state["loans"] = new_loans[:MAX_ITEMS]
-        _apply_hold_position_deltas(prev_holds, new_holds)
-        state["holds"] = new_holds[:MAX_ITEMS]
-
-    # Sync Goodreads on first run, explicit refresh, or >6h staleness
+    # Sync Goodreads on first run, explicit refresh, or >24h staleness
     prefs = state.get("prefs") or {}
     has_gr_source = bool(str(prefs.get("goodreadsRss") or "").strip() or str(prefs.get("goodreadsUser") or "").strip())
     should_sync_gr = force_goodreads or (has_gr_source and (not state.get("goodreadsBooks") or not state.get("lastGoodreadsSync")))
@@ -3887,15 +4006,58 @@ def cmd_sync(
         except ValueError:
             should_sync_gr = True
 
-    if should_sync_gr:
-        _sync_goodreads(state, gr, explicit=force_goodreads)
+    gr_delta = _fetch_goodreads_delta(state, gr, explicit=force_goodreads) if should_sync_gr else None
 
-    state["lastSync"] = now_utc_iso()
-    state["lastError"] = "; ".join(errors[:3]) if errors else ""
-    if notify or synced_any_lib:
-        dispatch_notifications(state)
-    save_state(state)
-    return public_status_payload(state)
+    def apply_sync(fresh: dict) -> None:
+        concurrent_write = int(fresh.get("stateRevision") or 0) != start_revision
+        fresh_active_slugs = {
+            l["slug"]
+            for l in (fresh.get("libraries") or [])
+            if l.get("enabled", True) and KeyringStore.has_credentials(l["slug"], provider=library_provider(l))
+        }
+        if synced_slugs:
+            prev_fresh_loans = list(fresh.get("loans") or [])
+            prev_fresh_holds = list(fresh.get("holds") or [])
+            merged_loans = [
+                item for item in prev_fresh_loans
+                if item.get("library") not in synced_slugs
+                or (item.get("library") in errors_by_slug and item.get("library") in fresh_active_slugs)
+            ]
+            merged_holds = [
+                item for item in prev_fresh_holds
+                if item.get("library") not in synced_slugs
+                or (item.get("library") in errors_by_slug and item.get("library") in fresh_active_slugs)
+            ]
+            for slug in synced_slugs:
+                if slug in errors_by_slug or slug not in fresh_active_slugs:
+                    continue
+                merged_loans.extend(fetched_loans_by_slug.get(slug) or [])
+                merged_holds.extend(fetched_holds_by_slug.get(slug) or [])
+            fresh["loans"] = merged_loans[:MAX_ITEMS]
+            _apply_hold_position_deltas(prev_fresh_holds, merged_holds)
+            fresh["holds"] = merged_holds[:MAX_ITEMS]
+
+        if gr_delta is not None:
+            _apply_goodreads_delta(fresh, gr_delta, concurrent_write=concurrent_write)
+
+        fresh["lastSync"] = now_utc_iso()
+        active_new_errors = [
+            err for slug, err in errors_by_slug.items() if slug in fresh_active_slugs
+        ]
+        preserved_errors = [
+            part.strip()
+            for part in str(fresh.get("lastError") or "").split(";")
+            if part.strip()
+            and part.strip().split(":", 1)[0] not in synced_slugs
+            and part.strip().split(":", 1)[0] in fresh_active_slugs
+        ]
+        combined_errors = active_new_errors + preserved_errors
+        fresh["lastError"] = "; ".join(combined_errors[:3]) if combined_errors else ""
+        if notify or synced_any_lib:
+            dispatch_notifications(fresh)
+
+    committed = commit_state_update(apply_sync, fallback_state=state)
+    return public_status_payload(committed)
 
 
 _SEARCH_STOPWORDS = {"the", "of", "a", "an", "and", "in", "to", "for", "by", "on", "is", "with", "at"}
@@ -4065,11 +4227,6 @@ def cmd_check_list(
 
     limit = max(1, min(15, int(max_books)))
     selected = [b for _p, b in candidates[:limit]]
-    avail_map = {
-        k: v for k, v in (state.get("bookAvailability") or {}).items()
-        if k not in finished_ids
-    }
-    avail_now_count = 0
     stamp = now_utc_iso()
 
     def scan_one(book: dict) -> tuple[str, dict | None]:
@@ -4115,25 +4272,33 @@ def cmd_check_list(
             "url": str(best.get("url") or ""),
         }
 
+    checked_updates: dict[str, dict] = {}
+    avail_now_count = 0
     if selected:
         with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
             futs = [pool.submit(scan_one, b) for b in selected]
             for fut in as_completed(futs):
                 bid, summary = fut.result()
                 if summary is not None:
-                    avail_map[bid] = summary
+                    checked_updates[bid] = summary
                     if summary.get("availableNow"):
                         avail_now_count += 1
 
-    # Cap stored entries at 100
-    if len(avail_map) > 100:
-        for stale_key in list(avail_map.keys())[: len(avail_map) - 100]:
-            avail_map.pop(stale_key, None)
+    def apply_check(fresh: dict) -> None:
+        avail_map = {
+            k: v for k, v in (fresh.get("bookAvailability") or {}).items()
+            if k not in finished_ids
+        }
+        avail_map.update(checked_updates)
+        # Cap stored entries at 100
+        if len(avail_map) > 100:
+            for stale_key in list(avail_map.keys())[: len(avail_map) - 100]:
+                avail_map.pop(stale_key, None)
+        fresh["bookAvailability"] = avail_map
 
-    state["bookAvailability"] = avail_map
-    save_state(state)
+    committed = commit_state_update(apply_check, fallback_state=state)
     msg = f"Checked {len(selected)} book(s) ({avail_now_count} available now)"
-    return public_status_payload(state, {"actionMessage": msg, "actionOk": True})
+    return public_status_payload(committed, {"actionMessage": msg, "actionOk": True})
 
 
 def _read_stdin_json() -> dict:
@@ -4237,7 +4402,8 @@ def main(argv: list[str] | None = None) -> int:
     p_m_bump.add_argument("--days", type=int, default=14)
 
     sub.add_parser("update-prefs")
-    sub.add_parser("clear-error")
+    p_clear = sub.add_parser("clear-error")
+    p_clear.add_argument("--expected", default="")
 
     args = parser.parse_args(argv)
     state = load_state()
@@ -4251,9 +4417,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "clear-error":
-            state["lastError"] = ""
-            save_state(state)
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+            has_expected = args.expected != ""
+            expected = neutralize_markup(args.expected, 180) if has_expected else ""
+
+            def apply_clear(fresh: dict) -> bool:
+                cur = neutralize_markup(fresh.get("lastError") or "", 180)
+                if has_expected and cur != expected:
+                    return False
+                if not fresh.get("lastError"):
+                    return False
+                fresh["lastError"] = ""
+                return True
+
+            committed = commit_state_update(apply_clear, fallback_state=state)
+            print(json.dumps(public_status_payload(committed), ensure_ascii=False))
             return 0
 
         if args.cmd == "sync":
@@ -4269,11 +4446,15 @@ def main(argv: list[str] | None = None) -> int:
                 res = vg.renew_checkouts(sess, lib, auth_ctx, [args.checkout_id])  # type: ignore[arg-type]
             else:
                 res = bc.renew_checkouts(sess, lib["slug"], str(auth_ctx), [args.checkout_id])
-            _refresh_library_loans_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            _clear_library_error(state, lib["slug"])
-            save_state(state)
+            updated_loans = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+
+            def apply_renew(fresh: dict) -> None:
+                _merge_library_loans(fresh, lib["slug"], updated_loans)
+                _clear_library_error(fresh, lib["slug"])
+
+            committed = commit_state_update(apply_renew, fallback_state=state)
             msg = f"Renewed {res['renewed']} item" if res["renewed"] else ("; ".join(res["messages"]) or "Not eligible to renew")
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": res["renewed"] > 0}), ensure_ascii=False))
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": res["renewed"] > 0}), ensure_ascii=False))
             return 0
 
         if args.cmd == "renew-all":
@@ -4300,6 +4481,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             total_renewed = 0
             msgs = []
+            updated_loans_by_slug: dict[str, list[dict]] = {}
             for slug, cids in by_lib.items():
                 lib = _find_library(state, slug)
                 provider = library_provider(lib)
@@ -4315,12 +4497,22 @@ def main(argv: list[str] | None = None) -> int:
                     res = bc.renew_checkouts(sess, slug, str(auth_ctx), cids)
                 total_renewed += res["renewed"]
                 msgs.extend(res["messages"])
-                _refresh_library_loans_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-                _clear_library_error(state, slug)
-            save_state(state)
+                updated_loans_by_slug[slug] = _fetch_library_loans(
+                    prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg
+                )
+
+            def apply_renew_all(fresh: dict) -> bool:
+                if not updated_loans_by_slug:
+                    return False
+                for slug, updated_loans in updated_loans_by_slug.items():
+                    _merge_library_loans(fresh, slug, updated_loans)
+                    _clear_library_error(fresh, slug)
+                return True
+
+            committed = commit_state_update(apply_renew_all, fallback_state=state)
             msg = f"Renewed {total_renewed} item(s)" + (f" ({'; '.join(msgs[:2])})" if msgs else "")
             ok = total_renewed > 0 or not msgs
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
             return 0
 
         if args.cmd == "place-hold":
@@ -4332,12 +4524,16 @@ def main(argv: list[str] | None = None) -> int:
                 res = vg.place_hold(sess, lib, auth_ctx, args.metadata_id, args.material_type, branch)  # type: ignore[arg-type]
             else:
                 res = bc.place_hold(sess, lib["slug"], str(auth_ctx), args.metadata_id, args.material_type, branch)
-            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            _clear_library_error(state, lib["slug"])
-            save_state(state)
+            updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+
+            def apply_place_hold(fresh: dict) -> None:
+                _merge_library_holds(fresh, lib["slug"], updated_holds)
+                _clear_library_error(fresh, lib["slug"])
+
+            committed = commit_state_update(apply_place_hold, fallback_state=state)
             pos = res.get("position", 0)
             msg = f"Hold placed at {lib['shortName']}" + (f" (Queue #{pos})" if pos > 0 else "")
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "cancel-hold":
@@ -4348,11 +4544,15 @@ def main(argv: list[str] | None = None) -> int:
                 vg.cancel_hold(sess, lib, auth_ctx, args.hold_id, args.metadata_id)  # type: ignore[arg-type]
             else:
                 bc.cancel_hold(sess, lib["slug"], str(auth_ctx), args.hold_id, args.metadata_id)
-            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            _clear_library_error(state, lib["slug"])
-            save_state(state)
+            updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+
+            def apply_cancel_hold(fresh: dict) -> None:
+                _merge_library_holds(fresh, lib["slug"], updated_holds)
+                _clear_library_error(fresh, lib["slug"])
+
+            committed = commit_state_update(apply_cancel_hold, fallback_state=state)
             msg = f"Cancelled hold at {lib['shortName']}"
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "suspend-hold":
@@ -4368,14 +4568,18 @@ def main(argv: list[str] | None = None) -> int:
                 res = vg.update_hold_suspension(sess, lib, auth_ctx, args.hold_id, suspended, end_date)  # type: ignore[arg-type]
             else:
                 res = bc.update_hold_suspension(sess, lib["slug"], str(auth_ctx), args.hold_id, suspended, end_date)
-            _refresh_library_holds_in_state(state, prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            _clear_library_error(state, lib["slug"])
-            save_state(state)
+            updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+
+            def apply_suspend_hold(fresh: dict) -> None:
+                _merge_library_holds(fresh, lib["slug"], updated_holds)
+                _clear_library_error(fresh, lib["slug"])
+
+            committed = commit_state_update(apply_suspend_hold, fallback_state=state)
             if suspended:
                 msg = f"Paused hold until {res['endDate']}" if res.get("endDate") else f"Paused hold at {lib['shortName']}"
             else:
                 msg = f"Resumed hold at {lib['shortName']}"
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "check-list":
@@ -4388,24 +4592,38 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "goodreads-sync":
-            ok, err = _sync_goodreads(state, gr, explicit=True)
-            save_state(state)
-            msg = f"Loaded {len(state.get('goodreadsBooks') or [])} Goodreads books" if ok else (err or "Goodreads sync failed")
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
+            start_revision = int(state.get("stateRevision") or 0)
+            delta = _fetch_goodreads_delta(state, gr, explicit=True)
+
+            def apply_gr_sync(fresh: dict) -> bool:
+                concurrent_write = int(fresh.get("stateRevision") or 0) != start_revision
+                return _apply_goodreads_delta(fresh, delta, concurrent_write=concurrent_write)
+
+            committed = commit_state_update(apply_gr_sync, fallback_state=state)
+            ok = bool(delta.get("ok"))
+            err = str(delta.get("error") or "")
+            msg = f"Loaded {len(committed.get('goodreadsBooks') or [])} Goodreads books" if ok else (err or "Goodreads sync failed")
+            print(json.dumps(public_status_payload(committed, {"actionMessage": msg, "actionOk": ok}), ensure_ascii=False))
             return 0
 
         if args.cmd == "goodreads-import":
             imported = gr.import_csv(args.csv)
-            profile_books = [b for b in (state.get("goodreadsBooks") or []) if not str(b.get("id", "")).startswith("gr-csv:")]
-            state["goodreadsBooks"] = _dedupe_goodreads(imported + profile_books)
-            state["lastGoodreadsSync"] = now_utc_iso()
-            state["goodreadsError"] = ""
-            state["goodreadsBlockedUntil"] = ""
-            save_state(state)
+
+            def apply_gr_import(fresh: dict) -> None:
+                profile_books = [
+                    b for b in (fresh.get("goodreadsBooks") or [])
+                    if not str(b.get("id", "")).startswith("gr-csv:")
+                ]
+                fresh["goodreadsBooks"] = _dedupe_goodreads(imported + profile_books)
+                fresh["lastGoodreadsSync"] = now_utc_iso()
+                fresh["goodreadsError"] = ""
+                fresh["goodreadsBlockedUntil"] = ""
+
+            committed = commit_state_update(apply_gr_import, fallback_state=state)
             print(
                 json.dumps(
                     public_status_payload(
-                        state,
+                        committed,
                         {"actionMessage": f"Imported {len(imported)} Goodreads books", "actionOk": True},
                     ),
                     ensure_ascii=False,
@@ -4416,7 +4634,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "save-account":
             data = _read_stdin_json()
             lib = _find_library(state, str(data.get("library") or ""))
-            provider = library_provider(lib)
+            lib_slug = lib["slug"]
+            lib_short = lib["shortName"]
             username = str(data.get("username") or "").strip()
             pin = str(data.get("pin") or "").strip()
             branch = neutralize_markup(data.get("branch") or lib.get("defaultBranch") or "", 24)
@@ -4426,39 +4645,41 @@ def main(argv: list[str] | None = None) -> int:
             )
             lib_loans = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
             lib_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
+            discovered_branches = None
             if prov == "vega":
                 pickup_branches = vg.fetch_pickup_locations(sess, lib, auth_ctx)  # type: ignore[arg-type]
                 if pickup_branches:
-                    lib["branches"] = pickup_branches
+                    discovered_branches = pickup_branches
                 if not branch:
                     pref_loc = str(auth_ctx.get("preferredPickupLocation") or "") if isinstance(auth_ctx, dict) else ""
                     branch = pref_loc or (pickup_branches[0]["id"] if pickup_branches else "")
             elif not lib.get("branches"):
-                meta = bc.discover_library(lib["slug"])
+                meta = bc.discover_library(lib_slug)
                 if meta and meta.get("branches"):
-                    lib["branches"] = meta["branches"]
-            KeyringStore.set_credentials(lib["slug"], username, pin, provider=provider)
-            if branch:
-                lib["defaultBranch"] = branch
-            lib["enabled"] = True
-            prev_holds = list(state.get("holds") or [])
-            state["loans"] = lib_loans + [
-                l for l in state.get("loans", []) if l.get("library") != lib["slug"]
-            ]
-            combined_holds = lib_holds + [
-                h for h in prev_holds if h.get("library") != lib["slug"]
-            ]
-            _apply_hold_position_deltas(prev_holds, combined_holds)
-            state["holds"] = combined_holds[:MAX_ITEMS]
-            state["lastSync"] = now_utc_iso()
-            state["lastError"] = ""
-            dispatch_notifications(state)
-            save_state(state)
-            msg = f"Connected {lib['shortName']} ({len(lib_loans)} loans, {len(lib_holds)} holds)"
+                    discovered_branches = meta["branches"]
+
+            def apply_save_account(fresh: dict) -> None:
+                fresh_lib = _find_library(fresh, lib_slug)
+                KeyringStore.set_credentials(
+                    fresh_lib["slug"], username, pin, provider=library_provider(fresh_lib)
+                )
+                if discovered_branches:
+                    fresh_lib["branches"] = discovered_branches
+                if branch:
+                    fresh_lib["defaultBranch"] = branch
+                fresh_lib["enabled"] = True
+                _merge_library_loans(fresh, fresh_lib["slug"], lib_loans)
+                _merge_library_holds(fresh, fresh_lib["slug"], lib_holds)
+                _clear_library_error(fresh, fresh_lib["slug"])
+                fresh["lastSync"] = now_utc_iso()
+                dispatch_notifications(fresh)
+
+            committed = commit_state_update(apply_save_account, fallback_state=state)
+            msg = f"Connected {lib_short} ({len(lib_loans)} loans, {len(lib_holds)} holds)"
             print(
                 json.dumps(
                     public_status_payload(
-                        state, {"actionMessage": msg, "actionOk": True}
+                        committed, {"actionMessage": msg, "actionOk": True}
                     ),
                     ensure_ascii=False,
                 )
@@ -4466,15 +4687,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "remove-account":
-            lib = _find_library(state, args.library)
-            KeyringStore.delete_credentials(lib["slug"], provider=library_provider(lib))
-            state["loans"] = [l for l in state.get("loans", []) if l.get("library") != lib["slug"]]
-            state["holds"] = [h for h in state.get("holds", []) if h.get("library") != lib["slug"]]
-            save_state(state)
+            removed_short = ""
+
+            def apply_remove_account(fresh: dict) -> None:
+                nonlocal removed_short
+                fresh_lib = _find_library(fresh, args.library)
+                removed_short = fresh_lib["shortName"]
+                KeyringStore.delete_credentials(fresh_lib["slug"], provider=library_provider(fresh_lib))
+                fresh["loans"] = [l for l in fresh.get("loans", []) if l.get("library") != fresh_lib["slug"]]
+                fresh["holds"] = [h for h in fresh.get("holds", []) if h.get("library") != fresh_lib["slug"]]
+                _clear_library_error(fresh, fresh_lib["slug"])
+
+            committed = commit_state_update(apply_remove_account, fallback_state=state)
             print(
                 json.dumps(
                     public_status_payload(
-                        state, {"actionMessage": f"Disconnected {lib['shortName']}", "actionOk": True}
+                        committed, {"actionMessage": f"Disconnected {removed_short}", "actionOk": True}
                     ),
                     ensure_ascii=False,
                 )
@@ -4494,37 +4722,7 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     raise ValueError(f"Library '{target}' already exists")
                 discovered = vg.discover_library(target)
-                existing_slugs = {l.get("slug") for l in (state.get("libraries") or [])}
-                slug = discovered["slug"]
-                if slug in existing_slugs:
-                    cand = f"{slug[:27]}-vega"
-                    if cand not in existing_slugs and SLUG_RE.match(cand):
-                        slug = cand
-                    else:
-                        suffix = hashlib.sha256(discovered["catalogHost"].encode()).hexdigest()[:6]
-                        slug = f"{slug[:25]}-{suffix}"
-                name = user_name or discovered["name"]
-                short_name = _derive_short_name(user_name, slug.upper()) if user_name else discovered["shortName"]
                 od_key = validate_slug(args.overdrive_key) if args.overdrive_key.strip() else discovered["overdriveKey"]
-                branches = []
-                entry = {
-                    "slug": slug,
-                    "provider": "vega",
-                    "name": name,
-                    "shortName": short_name,
-                    "catalogHost": discovered["catalogHost"],
-                    "apiHost": discovered["apiHost"],
-                    "authHost": discovered["authHost"],
-                    "authPath": discovered["authPath"],
-                    "customerDomain": discovered["customerDomain"],
-                    "siteCode": discovered["siteCode"],
-                    "idpType": discovered["idpType"],
-                    "overdriveKey": od_key,
-                    "defaultBranch": "",
-                    "branches": branches,
-                    "enabled": True,
-                    "custom": True,
-                }
             else:
                 slug = target
                 if any(l.get("slug") == slug for l in state.get("libraries") or []):
@@ -4534,32 +4732,80 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(
                         f"Could not find BiblioCommons library '{slug}'; check subdomain or enter a display name"
                     )
-                name = user_name or (discovered["name"] if discovered else slug.upper())
-                short_name = discovered["shortName"] if (discovered and not user_name) else name[:28]
                 od_key = (
                     validate_slug(args.overdrive_key)
                     if args.overdrive_key.strip()
                     else (discovered["overdriveKey"] if discovered else "")
                 )
                 branches = discovered["branches"] if (discovered and discovered.get("branches")) else bc.fetch_locations(slug, [])
-                entry = {
-                    "slug": slug,
-                    "provider": "bibliocommons",
-                    "catalogHost": f"{slug}.bibliocommons.com",
-                    "name": name,
-                    "shortName": short_name,
-                    "overdriveKey": od_key,
-                    "defaultBranch": branches[0]["id"] if branches else "",
-                    "branches": branches,
-                    "enabled": True,
-                    "custom": True,
-                }
-            state.setdefault("libraries", []).append(entry)
-            save_state(state)
+
+            added_short = ""
+
+            def apply_add_library(fresh: dict) -> None:
+                nonlocal added_short
+                if len(fresh.get("libraries") or []) >= MAX_LIBRARIES:
+                    raise ValueError("Maximum number of libraries reached")
+                if provider == "vega":
+                    if any(
+                        library_provider(l) == "vega"
+                        and str(l.get("catalogHost") or "").lower() == target
+                        for l in fresh.get("libraries") or []
+                    ):
+                        raise ValueError(f"Library '{target}' already exists")
+                    existing_slugs = {l.get("slug") for l in (fresh.get("libraries") or [])}
+                    vega_slug = discovered["slug"]
+                    if vega_slug in existing_slugs:
+                        cand = f"{vega_slug[:27]}-vega"
+                        if cand not in existing_slugs and SLUG_RE.match(cand):
+                            vega_slug = cand
+                        else:
+                            suffix = hashlib.sha256(discovered["catalogHost"].encode()).hexdigest()[:6]
+                            vega_slug = f"{vega_slug[:25]}-{suffix}"
+                    name = user_name or discovered["name"]
+                    short_name = _derive_short_name(user_name, vega_slug.upper()) if user_name else discovered["shortName"]
+                    entry = {
+                        "slug": vega_slug,
+                        "provider": "vega",
+                        "name": name,
+                        "shortName": short_name,
+                        "catalogHost": discovered["catalogHost"],
+                        "apiHost": discovered["apiHost"],
+                        "authHost": discovered["authHost"],
+                        "authPath": discovered["authPath"],
+                        "customerDomain": discovered["customerDomain"],
+                        "siteCode": discovered["siteCode"],
+                        "idpType": discovered["idpType"],
+                        "overdriveKey": od_key,
+                        "defaultBranch": "",
+                        "branches": [],
+                        "enabled": True,
+                        "custom": True,
+                    }
+                else:
+                    if any(l.get("slug") == target for l in fresh.get("libraries") or []):
+                        raise ValueError(f"Library '{target}' already exists")
+                    name = user_name or (discovered["name"] if discovered else target.upper())
+                    short_name = discovered["shortName"] if (discovered and not user_name) else name[:28]
+                    entry = {
+                        "slug": target,
+                        "provider": "bibliocommons",
+                        "catalogHost": f"{target}.bibliocommons.com",
+                        "name": name,
+                        "shortName": short_name,
+                        "overdriveKey": od_key,
+                        "defaultBranch": branches[0]["id"] if branches else "",
+                        "branches": branches,
+                        "enabled": True,
+                        "custom": True,
+                    }
+                added_short = entry["shortName"]
+                fresh.setdefault("libraries", []).append(entry)
+
+            committed = commit_state_update(apply_add_library, fallback_state=state)
             print(
                 json.dumps(
                     public_status_payload(
-                        state, {"actionMessage": f"Added {entry['shortName']}", "actionOk": True}
+                        committed, {"actionMessage": f"Added {added_short}", "actionOk": True}
                     ),
                     ensure_ascii=False,
                 )
@@ -4567,17 +4813,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "remove-library":
-            lib = _find_library(state, args.library)
-            slug = lib["slug"]
-            KeyringStore.delete_credentials(slug, provider=library_provider(lib))
-            state["libraries"] = [l for l in (state.get("libraries") or []) if l.get("slug") != slug]
-            state["loans"] = [l for l in (state.get("loans") or []) if l.get("library") != slug]
-            state["holds"] = [h for h in (state.get("holds") or []) if h.get("library") != slug]
-            save_state(state)
+            removed_short = ""
+
+            def apply_remove_library(fresh: dict) -> None:
+                nonlocal removed_short
+                fresh_lib = _find_library(fresh, args.library)
+                slug = fresh_lib["slug"]
+                removed_short = fresh_lib["shortName"]
+                KeyringStore.delete_credentials(slug, provider=library_provider(fresh_lib))
+                fresh["libraries"] = [l for l in (fresh.get("libraries") or []) if l.get("slug") != slug]
+                fresh["loans"] = [l for l in (fresh.get("loans") or []) if l.get("library") != slug]
+                fresh["holds"] = [h for h in (fresh.get("holds") or []) if h.get("library") != slug]
+                _clear_library_error(fresh, slug)
+
+            committed = commit_state_update(apply_remove_library, fallback_state=state)
             print(
                 json.dumps(
                     public_status_payload(
-                        state, {"actionMessage": f"Removed {lib['shortName']}", "actionOk": True}
+                        committed, {"actionMessage": f"Removed {removed_short}", "actionOk": True}
                     ),
                     ensure_ascii=False,
                 )
@@ -4585,32 +4838,47 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "toggle-library":
-            lib = _find_library(state, args.library)
-            lib["enabled"] = args.enabled == "true"
-            save_state(state)
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+            enabled_val = args.enabled == "true"
+
+            def apply_toggle(fresh: dict) -> None:
+                fresh_lib = _find_library(fresh, args.library)
+                fresh_lib["enabled"] = enabled_val
+
+            committed = commit_state_update(apply_toggle, fallback_state=state)
+            print(json.dumps(public_status_payload(committed), ensure_ascii=False))
             return 0
 
         if args.cmd == "topic-add":
             topic = neutralize_markup(args.topic, 60)
             if not topic:
                 raise ValueError("Topic cannot be empty")
-            topics = state.setdefault("researchTopics", [])
-            if all(t.lower() != topic.lower() for t in topics):
+
+            def apply_topic_add(fresh: dict) -> bool:
+                topics = fresh.setdefault("researchTopics", [])
+                if any(t.lower() == topic.lower() for t in topics):
+                    return False
                 if len(topics) >= MAX_TOPICS:
                     topics.pop(0)
                 topics.append(topic)
-                save_state(state)
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+                return True
+
+            committed = commit_state_update(apply_topic_add, fallback_state=state)
+            print(json.dumps(public_status_payload(committed), ensure_ascii=False))
             return 0
 
         if args.cmd == "topic-remove":
             target = str(args.topic or "").strip().lower()
-            state["researchTopics"] = [
-                t for t in (state.get("researchTopics") or []) if t.lower() != target
-            ]
-            save_state(state)
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+
+            def apply_topic_remove(fresh: dict) -> bool:
+                before = fresh.get("researchTopics") or []
+                after = [t for t in before if t.lower() != target]
+                if len(after) == len(before):
+                    return False
+                fresh["researchTopics"] = after
+                return True
+
+            committed = commit_state_update(apply_topic_remove, fallback_state=state)
+            print(json.dumps(public_status_payload(committed), ensure_ascii=False))
             return 0
 
         if args.cmd == "manual-add":
@@ -4639,88 +4907,107 @@ def main(argv: list[str] | None = None) -> int:
                 "format": fmt,
                 "url": "https://libbyapp.com/shelf/loans" if "libby" in fmt.lower() else "",
             }
-            items = state.setdefault("manualItems", [])
-            if len(items) >= MAX_ITEMS:
-                items.pop(0)
-            items.append(item)
-            dispatch_notifications(state)
-            save_state(state)
+
+            def apply_manual_add(fresh: dict) -> None:
+                items = fresh.setdefault("manualItems", [])
+                if len(items) >= MAX_ITEMS:
+                    items.pop(0)
+                items.append(item)
+                dispatch_notifications(fresh)
+
+            committed = commit_state_update(apply_manual_add, fallback_state=state)
             print(
                 json.dumps(
-                    public_status_payload(state, {"actionMessage": f"Tracked {title}", "actionOk": True}),
+                    public_status_payload(committed, {"actionMessage": f"Tracked {title}", "actionOk": True}),
                     ensure_ascii=False,
                 )
             )
             return 0
 
         if args.cmd == "manual-remove":
-            state["manualItems"] = [
-                m for m in (state.get("manualItems") or []) if m.get("id") != args.id
-            ]
-            save_state(state)
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+            def apply_manual_remove(fresh: dict) -> bool:
+                before = fresh.get("manualItems") or []
+                after = [m for m in before if m.get("id") != args.id]
+                if len(after) == len(before):
+                    return False
+                fresh["manualItems"] = after
+                return True
+
+            committed = commit_state_update(apply_manual_remove, fallback_state=state)
+            print(json.dumps(public_status_payload(committed), ensure_ascii=False))
             return 0
 
         if args.cmd == "manual-bump":
             days = max(1, min(90, int(args.days or 14)))
-            target_item = None
-            for item in state.get("manualItems") or []:
-                if item.get("id") == args.id:
-                    target_item = item
-                    break
-            if not target_item:
-                raise ValueError("Tracked item not found")
-            cur_iso = parse_iso_date(target_item.get("dueDate") or target_item.get("expiryDate") or "")
-            base_dt = date.fromisoformat(cur_iso) if cur_iso else today_local()
-            if base_dt < today_local():
-                base_dt = today_local()
-            next_iso = (base_dt + timedelta(days=days)).isoformat()
-            target_item["dueDate"] = next_iso
-            if str(target_item.get("kind") or "").lower() == "pickup":
-                target_item["expiryDate"] = next_iso
-            save_state(state)
-            msg = f"Extended {neutralize_markup(target_item.get('title') or 'item', 60)} to {next_iso}"
-            print(json.dumps(public_status_payload(state, {"actionMessage": msg, "actionOk": True}), ensure_ascii=False))
+            bumped_msg = ""
+
+            def apply_manual_bump(fresh: dict) -> None:
+                nonlocal bumped_msg
+                target_item = None
+                for item in fresh.get("manualItems") or []:
+                    if item.get("id") == args.id:
+                        target_item = item
+                        break
+                if not target_item:
+                    raise ValueError("Tracked item not found")
+                cur_iso = parse_iso_date(target_item.get("dueDate") or target_item.get("expiryDate") or "")
+                base_dt = date.fromisoformat(cur_iso) if cur_iso else today_local()
+                if base_dt < today_local():
+                    base_dt = today_local()
+                next_iso = (base_dt + timedelta(days=days)).isoformat()
+                target_item["dueDate"] = next_iso
+                if str(target_item.get("kind") or "").lower() == "pickup":
+                    target_item["expiryDate"] = next_iso
+                bumped_msg = f"Extended {neutralize_markup(target_item.get('title') or 'item', 60)} to {next_iso}"
+
+            committed = commit_state_update(apply_manual_bump, fallback_state=state)
+            print(json.dumps(public_status_payload(committed, {"actionMessage": bumped_msg, "actionOk": True}), ensure_ascii=False))
             return 0
 
         if args.cmd == "update-prefs":
             data = _read_stdin_json()
-            prefs = state.setdefault("prefs", dict(DEFAULT_PREFS))
-            prev_user = str(prefs.get("goodreadsUser") or "")
-            prev_rss = str(prefs.get("goodreadsRss") or "")
+            updates: dict[str, object] = {}
             if "goodreadsUser" in data:
                 val = str(data["goodreadsUser"] or "").strip()
-                prefs["goodreadsUser"] = validate_goodreads_user(val) if val else ""
+                updates["goodreadsUser"] = validate_goodreads_user(val) if val else ""
             if "goodreadsRss" in data:
                 rss = str(data["goodreadsRss"] or "").strip()
                 if rss:
                     safe_rss = validate_https_url(rss, extra_hosts={"www.goodreads.com"})
                     if not urllib.parse.urlsplit(safe_rss).path.startswith("/review/list_rss/"):
                         raise ValueError("RSS URL must point to www.goodreads.com/review/list_rss/...")
-                    prefs["goodreadsRss"] = safe_rss
+                    updates["goodreadsRss"] = safe_rss
                 else:
-                    prefs["goodreadsRss"] = ""
-            if (
-                str(prefs.get("goodreadsUser") or "") != prev_user
-                or str(prefs.get("goodreadsRss") or "") != prev_rss
-                or (not prefs.get("goodreadsUser") and not prefs.get("goodreadsRss"))
-            ):
-                state["goodreadsError"] = ""
-                state["goodreadsBlockedUntil"] = ""
+                    updates["goodreadsRss"] = ""
             if "returnWarnDays" in data:
-                prefs["returnWarnDays"] = max(1, min(14, int(data["returnWarnDays"])))
+                updates["returnWarnDays"] = max(1, min(14, int(data["returnWarnDays"])))
             if "pickupWarnDays" in data:
-                prefs["pickupWarnDays"] = max(1, min(14, int(data["pickupWarnDays"])))
+                updates["pickupWarnDays"] = max(1, min(14, int(data["pickupWarnDays"])))
             if "syncIntervalMinutes" in data:
-                prefs["syncIntervalMinutes"] = max(15, min(720, int(data["syncIntervalMinutes"])))
+                updates["syncIntervalMinutes"] = max(15, min(720, int(data["syncIntervalMinutes"])))
             if "autoSync" in data:
-                prefs["autoSync"] = bool(data["autoSync"])
+                updates["autoSync"] = bool(data["autoSync"])
             if "notificationsEnabled" in data:
-                prefs["notificationsEnabled"] = bool(data["notificationsEnabled"])
-            save_state(state)
+                updates["notificationsEnabled"] = bool(data["notificationsEnabled"])
+
+            def apply_update_prefs(fresh: dict) -> None:
+                prefs = fresh.setdefault("prefs", dict(DEFAULT_PREFS))
+                prev_user = str(prefs.get("goodreadsUser") or "")
+                prev_rss = str(prefs.get("goodreadsRss") or "")
+                for k, v in updates.items():
+                    prefs[k] = v
+                if (
+                    str(prefs.get("goodreadsUser") or "") != prev_user
+                    or str(prefs.get("goodreadsRss") or "") != prev_rss
+                    or (not prefs.get("goodreadsUser") and not prefs.get("goodreadsRss"))
+                ):
+                    fresh["goodreadsError"] = ""
+                    fresh["goodreadsBlockedUntil"] = ""
+
+            committed = commit_state_update(apply_update_prefs, fallback_state=state)
             print(
                 json.dumps(
-                    public_status_payload(state, {"actionMessage": "Preferences saved", "actionOk": True}),
+                    public_status_payload(committed, {"actionMessage": "Preferences saved", "actionOk": True}),
                     ensure_ascii=False,
                 )
             )

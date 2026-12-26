@@ -338,6 +338,7 @@ function parseStatus(raw) {
     bookAvailability: bookAvail,
     researchTopics: topics,
     prefs: prefs,
+    stateRevision: Math.max(0, Number(data.stateRevision || 0)),
     lastSync: String(data.lastSync || ""),
     lastGoodreadsSync: String(data.lastGoodreadsSync || ""),
     goodreadsError: neutralizeMarkup(data.goodreadsError || "", 180),

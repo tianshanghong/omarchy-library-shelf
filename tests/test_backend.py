@@ -1883,5 +1883,177 @@ class HttpTransportSecurityTests(unittest.TestCase):
             _ = resp_bomb.content
 
 
+class StateConcurrencyTests(unittest.TestCase):
+    def test_clear_error_expected_preserves_newer_error_and_concurrent_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            try:
+                seed = ls.default_state()
+                seed["lastError"] = "seattle: new timeout"
+                seed["prefs"]["returnWarnDays"] = 7
+                seed["libraries"] = [{"slug": "seattle", "name": "SPL", "shortName": "SPL", "enabled": True}]
+                ls.commit_state_update(lambda fresh: fresh.update(seed))
+                rev_before = ls.load_state()["stateRevision"]
+
+                # Non-matching --expected must be a no-op and leave newer error + revision intact
+                with patch("sys.stdout", new_callable=io.StringIO) as out_noop:
+                    rc = ls.main(["clear-error", "--expected=seattle: old error"])
+                self.assertEqual(rc, 0)
+                st_after_noop = ls.load_state()
+                self.assertEqual(st_after_noop["lastError"], "seattle: new timeout")
+                self.assertEqual(st_after_noop["prefs"]["returnWarnDays"], 7)
+                self.assertEqual(st_after_noop["stateRevision"], rev_before)
+                self.assertEqual(json.loads(out_noop.getvalue())["lastError"], "seattle: new timeout")
+
+                # Matching --expected clears only lastError and preserves concurrent prefs/libraries
+                with patch("sys.stdout", new_callable=io.StringIO) as out_clr:
+                    rc2 = ls.main(["clear-error", "--expected=seattle: new timeout"])
+                self.assertEqual(rc2, 0)
+                st_after_clr = ls.load_state()
+                self.assertEqual(st_after_clr["lastError"], "")
+                self.assertEqual(st_after_clr["prefs"]["returnWarnDays"], 7)
+                self.assertEqual(len(st_after_clr["libraries"]), 1)
+                self.assertEqual(st_after_clr["stateRevision"], rev_before + 1)
+                self.assertEqual(json.loads(out_clr.getvalue())["stateRevision"], rev_before + 1)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_overlapping_cmd_sync_preserves_concurrent_prefs_and_library_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [
+                    {"slug": "seattle", "name": "SPL", "shortName": "SPL", "enabled": True},
+                    {"slug": "tpl", "name": "TPL", "shortName": "TPL", "enabled": True},
+                ]
+                seed["loans"] = [
+                    {"id": "tpl:c1", "library": "tpl", "title": "Old TPL Loan", "dueDate": "2026-12-30"}
+                ]
+                seed["prefs"]["returnWarnDays"] = 3
+                ls.save_state(seed)
+                stale_state = ls.load_state()
+
+                class RacingBC:
+                    def login(self, slug, user, pin):
+                        return object(), "ACC1"
+
+                    def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                        if slug == "seattle":
+                            # Simulate concurrent update-prefs, add-library, and remove-library mid-sync
+                            def concurrent_write(fresh: dict) -> None:
+                                fresh["prefs"]["returnWarnDays"] = 9
+                                fresh["libraries"] = [
+                                    l for l in fresh["libraries"] if l["slug"] != "tpl"
+                                ] + [{"slug": "sfpl", "name": "SFPL", "shortName": "SFPL", "enabled": True}]
+                                fresh["loans"] = [
+                                    l for l in fresh["loans"] if l["library"] != "tpl"
+                                ] + [{"id": "sfpl:c1", "library": "sfpl", "title": "New SFPL Loan", "dueDate": "2026-12-31"}]
+
+                            ls.commit_state_update(concurrent_write)
+                        return [{"id": f"{slug}:c2", "library": slug, "title": f"{slug} Loan", "dueDate": "2026-12-31"}]
+
+                    def fetch_holds(self, sess, slug, lib_name, acc_id):
+                        return []
+
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=json.dumps({"username": "u", "pin": "p"})):
+                    out = ls.cmd_sync(stale_state, bc_client=RacingBC())
+
+                final = ls.load_state()
+                self.assertEqual(final["prefs"]["returnWarnDays"], 9)
+                self.assertEqual(sorted(l["slug"] for l in final["libraries"]), ["seattle", "sfpl"])
+                loan_libs = sorted(l["library"] for l in final["loans"])
+                self.assertEqual(loan_libs, ["seattle", "sfpl"])
+                self.assertNotIn("tpl", loan_libs)
+                self.assertGreater(out["stateRevision"], 1)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_overlapping_cmd_check_list_preserves_concurrent_prefs(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [{"slug": "seattle", "name": "SPL", "shortName": "SPL", "enabled": True}]
+                seed["goodreadsBooks"] = [
+                    {"id": "gr:1", "title": "Antifragile", "shelf": "to-read", "searchQuery": "Antifragile"}
+                ]
+                seed["prefs"]["pickupWarnDays"] = 2
+                ls.save_state(seed)
+                stale_state = ls.load_state()
+
+                class RacingSearchBC:
+                    def search_catalog(self, lib, query, limit=3):
+                        ls.commit_state_update(lambda fresh: fresh["prefs"].__setitem__("pickupWarnDays", 6))
+                        return [{
+                            "source": "bibliocommons",
+                            "library": "seattle",
+                            "libraryName": "SPL",
+                            "metadataId": "S30C1",
+                            "title": "Antifragile",
+                            "author": "Nassim Taleb",
+                            "format": "BK",
+                            "materialType": "PHYSICAL",
+                            "available": True,
+                            "availableCopies": 1,
+                            "totalCopies": 2,
+                            "heldCopies": 0,
+                            "estimatedWaitDays": 0,
+                            "url": "https://seattle.bibliocommons.com/v2/record/S30C1",
+                        }]
+
+                class EmptyOD:
+                    def search_media(self, lib, query, limit=2):
+                        return []
+
+                with patch.object(ls.KeyringStore, "_backend_get", return_value=None):
+                    ls.cmd_check_list(stale_state, max_books=5, bc_client=RacingSearchBC(), od_client=EmptyOD())
+
+                final = ls.load_state()
+                self.assertEqual(final["prefs"]["pickupWarnDays"], 6)
+                self.assertTrue(final["bookAvailability"]["gr:1"]["availableNow"])
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_concurrent_commit_state_update_threads_lose_zero_updates(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            try:
+                ls.commit_state_update(lambda fresh: None)
+
+                def add_topic(i: int) -> None:
+                    ls.commit_state_update(
+                        lambda fresh: fresh.setdefault("researchTopics", []).append(f"Topic {i}")
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(add_topic, range(24)))
+
+                final = ls.load_state()
+                self.assertEqual(len(final["researchTopics"]), 24)
+                self.assertEqual(set(final["researchTopics"]), {f"Topic {i}" for i in range(24)})
+                self.assertEqual(final["stateRevision"], 25)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+
 if __name__ == "__main__":
     unittest.main()

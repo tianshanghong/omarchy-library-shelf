@@ -289,6 +289,18 @@ ShellRoot {
       svc.lastError = "seattle: stale error"
       svc.dismissNotice()
       check("dismissNotice clears actionMessage, lastError, and actionIsError", svc.actionMessage + ":" + svc.lastError + ":" + svc.actionIsError, "::false")
+      svc.enqueueStdin("update-prefs", { returnWarnDays: 5 })
+      check("unified mutation queue serializes stdin behind clear-error", svc.busyAction + ":" + svc._mutQueue.length + ":" + (svc._mutQueue[0] ? svc._mutQueue[0].kind : ""), "true:1:stdin")
+      var revNew = JSON.parse(JSON.stringify(snapshot))
+      revNew.stateRevision = 5
+      revNew.prefs.returnWarnDays = 6
+      check("applyStatus accepts newer stateRevision", svc.applyStatus(JSON.stringify(revNew)), true)
+      check("stateRevision updated to 5", svc.stateRevision, 5)
+      var revStale = JSON.parse(JSON.stringify(snapshot))
+      revStale.stateRevision = 4
+      revStale.prefs.returnWarnDays = 2
+      svc.applyStatus(JSON.stringify(revStale))
+      check("stale stateRevision snapshot does not overwrite newer prefs", svc.stateRevision + ":" + svc.effectivePrefs.returnWarnDays, "5:6")
       svc.flash("Held at SPL", false)
       check("success flash clears actionIsError", svc.actionIsError + ":" + svc.actionMessage, "false:Held at SPL")
       barPanel.trackFocus(true)
