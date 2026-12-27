@@ -2258,6 +2258,423 @@ class StateConcurrencyTests(unittest.TestCase):
                 else:
                     os.environ["XDG_DATA_HOME"] = old_xdg
 
+    def test_keyring_delete_surfaces_secret_tool_and_python_keyring_errors_without_leaking_secrets(self):
+        import types
+
+        # 1. secret-tool clear non-zero with stderr raises RuntimeError
+        def clear_err(cmd, **kwargs):
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="keyring locked")
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("subprocess.run", side_effect=clear_err),
+            self.assertRaises(RuntimeError) as err1,
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+        self.assertIn("keyring locked", str(err1.exception))
+
+        # 2. secret-tool clear raising OSError / TimeoutExpired raises RuntimeError
+        for raised in (OSError("spawn failed"), ls.subprocess.TimeoutExpired(["secret-tool"], 5)):
+            with (
+                patch("shutil.which", return_value="/usr/bin/secret-tool"),
+                patch("subprocess.run", side_effect=raised),
+                self.assertRaises(RuntimeError),
+            ):
+                ls.KeyringStore.delete_credentials("metro")
+
+        # 3. secret-tool clear rc=1 empty stderr + lookup rc=0 still present -> raises without leaking secret
+        secret_payload = json.dumps({"username": "CARD-999", "pin": "TOPSECRET88"})
+
+        def clear_missing_but_lookup_finds(cmd, **kwargs):
+            if "clear" in cmd:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=secret_payload, stderr="")
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("subprocess.run", side_effect=clear_missing_but_lookup_finds),
+            self.assertRaises(RuntimeError) as err3,
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+        self.assertIn("still present", str(err3.exception))
+        self.assertNotIn("TOPSECRET88", str(err3.exception))
+        self.assertNotIn("CARD-999", str(err3.exception))
+
+        # 4. secret-tool clear rc=1 empty stderr + lookup rc=1 empty stdout/stderr -> succeeds cleanly
+        def clear_absent_verified(cmd, **kwargs):
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("subprocess.run", side_effect=clear_absent_verified),
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+
+        # 5. python-keyring fallback cases
+        class FakeDeleteErr(Exception):
+            pass
+
+        class FakeKeyringErr(Exception):
+            pass
+
+        def make_fake_keyring(delete_fn, get_fn):
+            mod = types.ModuleType("keyring")
+            mod.errors = types.SimpleNamespace(PasswordDeleteError=FakeDeleteErr)
+            mod.delete_password = delete_fn
+            mod.get_password = get_fn
+            return mod
+
+        # 5a. generic KeyringError raises RuntimeError
+        kr_fail = make_fake_keyring(
+            lambda s, a: (_ for _ in ()).throw(FakeKeyringErr("bus denied")),
+            lambda s, a: None,
+        )
+        with (
+            patch("shutil.which", return_value=None),
+            patch.dict(sys.modules, {"keyring": kr_fail}),
+            self.assertRaises(RuntimeError) as err5a,
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+        self.assertIn("bus denied", str(err5a.exception))
+
+        # 5b. PasswordDeleteError when entry still exists raises without leaking secret
+        kr_still = make_fake_keyring(
+            lambda s, a: (_ for _ in ()).throw(FakeDeleteErr("locked")),
+            lambda s, a: secret_payload,
+        )
+        with (
+            patch("shutil.which", return_value=None),
+            patch.dict(sys.modules, {"keyring": kr_still}),
+            self.assertRaises(RuntimeError) as err5b,
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+        self.assertIn("still present", str(err5b.exception))
+        self.assertNotIn("TOPSECRET88", str(err5b.exception))
+        self.assertNotIn("CARD-999", str(err5b.exception))
+
+        # 5c. PasswordDeleteError when entry is genuinely absent succeeds
+        kr_absent = make_fake_keyring(
+            lambda s, a: (_ for _ in ()).throw(FakeDeleteErr("not found")),
+            lambda s, a: None,
+        )
+        with (
+            patch("shutil.which", return_value=None),
+            patch.dict(sys.modules, {"keyring": kr_absent}),
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+
+        # 5d. Neither secret-tool nor keyring available raises KeyringUnavailableError
+        real_import = __import__
+
+        def block_keyring(name, *args, **kwargs):
+            if name == "keyring":
+                raise ImportError("No module named 'keyring'")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            patch("shutil.which", return_value=None),
+            patch("builtins.__import__", side_effect=block_keyring),
+            self.assertRaises(ls.KeyringUnavailableError),
+        ):
+            ls.KeyringStore.delete_credentials("metro")
+
+    def test_legacy_account_disconnect_with_failed_keyring_delete_blocks_sync_and_actions(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            store: dict[tuple[str, str], str] = {}
+
+            def fake_get(service: str, account: str) -> str | None:
+                return store.get((service, account))
+
+            def fake_set(service: str, account: str, payload: str) -> None:
+                store[(service, account)] = payload
+
+            def fail_delete(service: str, account: str) -> None:
+                raise RuntimeError("keyring locked")
+
+            try:
+                # Legacy library entry: neither accountGeneration nor accountState set
+                seed = ls.default_state()
+                seed["lastError"] = "seattle: old error"
+                seed["libraries"] = [
+                    {
+                        "slug": "seattle",
+                        "provider": "bibliocommons",
+                        "name": "SPL",
+                        "shortName": "SPL",
+                        "defaultBranch": "CEN",
+                        "enabled": True,
+                    }
+                ]
+                seed["loans"] = [
+                    {"id": "seattle:c0", "checkoutId": "c0", "library": "seattle", "title": "Old Loan", "dueDate": date.today().isoformat(), "canRenew": True}
+                ]
+                seed["holds"] = [
+                    {"id": "seattle:h0", "holdId": "h0", "library": "seattle", "title": "Old Hold", "status": "READY_FOR_PICKUP", "expiryDate": date.today().isoformat()}
+                ]
+                ls.save_state(seed)
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", side_effect=fake_get),
+                    patch.object(ls.KeyringStore, "_backend_set", side_effect=fake_set),
+                    patch.object(ls.KeyringStore, "_backend_delete", side_effect=fail_delete),
+                ):
+                    ls.KeyringStore.set_credentials("seattle", "legacy-card", "1111")
+                    stale_state = ls.load_state()
+                    rev_before = stale_state["stateRevision"]
+                    disconnect_payload: dict = {}
+
+                    class InFlightBC:
+                        def __init__(self) -> None:
+                            self.login_calls = 0
+
+                        def login(self, slug, user, pin):
+                            self.login_calls += 1
+                            return object(), "ACC-LEGACY"
+
+                        def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                            with patch("sys.stdout", new_callable=io.StringIO) as out_rm:
+                                rc_rm = ls.main(["remove-account", "--library=seattle"])
+                            assert rc_rm == 1
+                            disconnect_payload.update(json.loads(out_rm.getvalue()))
+                            return [{"id": "seattle:a1", "library": "seattle", "title": "Leaked Loan", "dueDate": "2026-12-31"}]
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            return [{"id": "seattle:ah1", "holdId": "ah1", "library": "seattle", "title": "Leaked Hold", "status": "READY_FOR_PICKUP", "expiryDate": "2026-12-30"}]
+
+                    bc_inflight = InFlightBC()
+                    # In-flight sync finishes after failed disconnect; must discard Patron A data
+                    out_inflight = ls.cmd_sync(stale_state, bc_client=bc_inflight)
+
+                    self.assertFalse(disconnect_payload["ok"])
+                    self.assertFalse(disconnect_payload["actionOk"])
+                    self.assertIn("keyring locked", disconnect_payload["error"])
+                    self.assertIn("keyring locked", disconnect_payload["actionMessage"])
+                    self.assertFalse(disconnect_payload["libraries"][0]["connected"])
+                    self.assertEqual(disconnect_payload["loans"], [])
+                    self.assertEqual(disconnect_payload["holds"], [])
+
+                    # Disk state persisted disconnected tombstone, fresh non-empty generation, and failure flag
+                    disk = ls.load_state()
+                    lib_disk = disk["libraries"][0]
+                    self.assertEqual(lib_disk["accountState"], "disconnected")
+                    self.assertTrue(lib_disk["accountGeneration"])
+                    self.assertTrue(lib_disk["keyringDeleteFailed"])
+                    self.assertEqual(disk["loans"], [])
+                    self.assertEqual(disk["holds"], [])
+                    self.assertEqual(disk["lastError"], "")
+                    self.assertGreater(disk["stateRevision"], rev_before)
+                    self.assertEqual(out_inflight["loans"], [])
+                    self.assertEqual(out_inflight["holds"], [])
+
+                    # Subsequent sync must skip disconnected library even though stale creds remain in keyring
+                    class BombBC:
+                        def login(self, slug, user, pin):
+                            raise AssertionError("Must not sync disconnected library")
+
+                    out_next = ls.cmd_sync(ls.load_state(), bc_client=BombBC())
+                    self.assertEqual(out_next["loans"], [])
+                    self.assertEqual(out_next["holds"], [])
+                    self.assertFalse(out_next["libraries"][0]["connected"])
+
+                    # Status hides internal lifecycle fields and reports disconnected
+                    with patch("sys.stdout", new_callable=io.StringIO) as out_status:
+                        rc_st = ls.main(["status"])
+                    self.assertEqual(rc_st, 0)
+                    st_pub = json.loads(out_status.getvalue())
+                    self.assertFalse(st_pub["libraries"][0]["connected"])
+                    self.assertEqual(st_pub["summary"]["connectedCount"], 0)
+                    self.assertEqual(st_pub["loans"], [])
+                    self.assertEqual(st_pub["holds"], [])
+                    for hidden in ("accountState", "accountGeneration", "keyringDeleteFailed"):
+                        self.assertNotIn(hidden, st_pub["libraries"][0])
+
+                    # Scoped actions refuse to use disconnected library despite stale keyring entry
+                    for argv in (
+                        ["place-hold", "--library=seattle", "--metadata-id=S30C1", "--material-type=PHYSICAL"],
+                        ["renew", "--library=seattle", "--checkout-id=c0"],
+                    ):
+                        with (
+                            patch.object(ls, "BiblioCommonsClient", return_value=BombBC()),
+                            patch("sys.stdout", new_callable=io.StringIO) as out_act,
+                        ):
+                            rc_act = ls.main(argv)
+                        self.assertEqual(rc_act, 1)
+                        self.assertIn("Accounts", json.loads(out_act.getvalue())["error"])
+
+                    # renew-all skips disconnected library even if a loan row exists
+                    st_with_loan = ls.load_state()
+                    st_with_loan["loans"] = [
+                        {"id": "seattle:c0", "checkoutId": "c0", "library": "seattle", "title": "Stale", "dueDate": date.today().isoformat(), "canRenew": True}
+                    ]
+                    ls.save_state(st_with_loan)
+                    with (
+                        patch.object(ls, "BiblioCommonsClient", return_value=BombBC()),
+                        patch("sys.stdout", new_callable=io.StringIO) as out_ra,
+                    ):
+                        rc_ra = ls.main(["renew-all"])
+                    self.assertEqual(rc_ra, 0)
+                    self.assertIn("Renewed 0 item(s)", json.loads(out_ra.getvalue())["actionMessage"])
+
+                    # Reconnecting cleanly restores connected state and clears keyringDeleteFailed
+                    class ReconnectBC:
+                        def login(self, slug, user, pin):
+                            return object(), "ACC-NEW"
+
+                        def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                            return [{"id": "seattle:new1", "library": "seattle", "title": "New Loan", "dueDate": "2026-12-31"}]
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            return []
+
+                        def discover_library(self, slug):
+                            return None
+
+                    old_gen = disk["libraries"][0]["accountGeneration"]
+                    save_payload = json.dumps({"library": "seattle", "username": "new-card", "pin": "2222", "branch": "CEN"})
+                    with (
+                        patch.object(ls, "BiblioCommonsClient", return_value=ReconnectBC()),
+                        patch("sys.stdin", io.StringIO(save_payload)),
+                        patch("sys.stdout", new_callable=io.StringIO) as out_save,
+                        patch.object(ls, "dispatch_notifications", return_value=0),
+                    ):
+                        rc_save = ls.main(["save-account"])
+                    self.assertEqual(rc_save, 0)
+                    saved_pub = json.loads(out_save.getvalue())
+                    self.assertTrue(saved_pub["libraries"][0]["connected"])
+                    self.assertEqual([l["title"] for l in saved_pub["loans"]], ["New Loan"])
+                    saved_disk = ls.load_state()["libraries"][0]
+                    self.assertEqual(saved_disk["accountState"], "connected")
+                    self.assertNotEqual(saved_disk["accountGeneration"], old_gen)
+                    self.assertNotIn("keyringDeleteFailed", saved_disk)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_remove_library_failed_delete_prevents_stale_creds_on_readd(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            store: dict[tuple[str, str], str] = {}
+
+            def fake_get(service: str, account: str) -> str | None:
+                return store.get((service, account))
+
+            def fake_set(service: str, account: str, payload: str) -> None:
+                store[(service, account)] = payload
+
+            def fail_delete(service: str, account: str) -> None:
+                raise RuntimeError("delete failed")
+
+            class MockBC:
+                def discover_library(self, slug):
+                    return {
+                        "slug": slug,
+                        "name": "Seattle Public Library",
+                        "shortName": "SPL",
+                        "overdriveKey": "seattle",
+                        "branches": [{"id": "CEN", "name": "Central"}],
+                    }
+
+                def fetch_locations(self, slug, branches):
+                    return branches
+
+                def login(self, slug, user, pin):
+                    raise AssertionError("Re-added library must not auto-sync stale credentials")
+
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [
+                    {
+                        "slug": "seattle",
+                        "provider": "bibliocommons",
+                        "name": "SPL",
+                        "shortName": "SPL",
+                        "defaultBranch": "CEN",
+                        "enabled": True,
+                    }
+                ]
+                seed["loans"] = [
+                    {"id": "seattle:old", "library": "seattle", "title": "Old Patron Loan", "dueDate": "2026-12-31"}
+                ]
+                ls.save_state(seed)
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", side_effect=fake_get),
+                    patch.object(ls.KeyringStore, "_backend_set", side_effect=fake_set),
+                    patch.object(ls.KeyringStore, "_backend_delete", side_effect=fail_delete),
+                    patch.object(ls, "BiblioCommonsClient", return_value=MockBC()),
+                ):
+                    ls.KeyringStore.set_credentials("seattle", "old-card", "1111")
+                    with patch("sys.stdout", new_callable=io.StringIO) as out_rm:
+                        rc_rm = ls.main(["remove-library", "--library=seattle"])
+                    self.assertEqual(rc_rm, 1)
+                    rm_pub = json.loads(out_rm.getvalue())
+                    self.assertFalse(rm_pub["ok"])
+                    self.assertFalse(rm_pub["actionOk"])
+                    self.assertIn("delete failed", rm_pub["error"])
+                    self.assertEqual(rm_pub["libraries"], [])
+                    self.assertEqual(rm_pub["loans"], [])
+
+                    with patch("sys.stdout", new_callable=io.StringIO) as out_add:
+                        rc_add = ls.main(["add-library", "--slug=seattle"])
+                    self.assertEqual(rc_add, 0)
+                    add_pub = json.loads(out_add.getvalue())
+                    self.assertFalse(add_pub["libraries"][0]["connected"])
+                    add_disk = ls.load_state()["libraries"][0]
+                    self.assertEqual(add_disk["accountState"], "disconnected")
+                    self.assertTrue(add_disk["accountGeneration"])
+
+                    sync_out = ls.cmd_sync(ls.load_state(), bc_client=MockBC())
+                    self.assertEqual(sync_out["loans"], [])
+                    self.assertFalse(sync_out["libraries"][0]["connected"])
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_remove_clean_disconnected_library_ignores_missing_keyring_backend(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [
+                    {
+                        "slug": "seattle",
+                        "provider": "bibliocommons",
+                        "name": "SPL",
+                        "shortName": "SPL",
+                        "accountState": "disconnected",
+                        "accountGeneration": "gen-disc",
+                        "enabled": True,
+                    }
+                ]
+                ls.save_state(seed)
+                with (
+                    patch.object(ls.KeyringStore, "_backend_delete", side_effect=ls.KeyringUnavailableError("no keyring")),
+                    patch("sys.stdout", new_callable=io.StringIO) as out_rm,
+                ):
+                    rc = ls.main(["remove-library", "--library=seattle"])
+                self.assertEqual(rc, 0)
+                rm_pub = json.loads(out_rm.getvalue())
+                self.assertTrue(rm_pub["ok"])
+                self.assertTrue(rm_pub["actionOk"])
+                self.assertEqual(rm_pub["libraries"], [])
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_send_notification_returns_false_on_timeout(self):
+        with patch("subprocess.run", side_effect=ls.subprocess.TimeoutExpired(["omarchy-notification-send"], 5)):
+            self.assertFalse(ls._send_notification("Due today", "Book A", "critical"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -304,6 +304,35 @@ ShellRoot {
       revStale.prefs.returnWarnDays = 2
       svc.applyStatus(JSON.stringify(revStale))
       check("stale stateRevision snapshot does not overwrite newer prefs", svc.stateRevision + ":" + svc.effectivePrefs.returnWarnDays, "5:6")
+      var discPartialFail = {
+        ok: false,
+        stateRevision: 6,
+        error: "Disconnected SPL, but failed to clear keyring credentials: keyring locked",
+        actionMessage: "Disconnected SPL, but failed to clear keyring credentials: keyring locked",
+        actionOk: false,
+        libraries: [
+          { slug: "seattle", provider: "bibliocommons", catalogHost: "seattle.bibliocommons.com", name: "The Seattle Public Library", shortName: "SPL", overdriveKey: "seattle", defaultBranch: "CEN", branches: [], enabled: true, custom: false, connected: false }
+        ],
+        loans: [],
+        holds: [],
+        manualItems: [],
+        goodreadsBooks: [],
+        goodreadsToReadCount: 0,
+        bookAvailability: {},
+        researchTopics: [],
+        prefs: snapshot.prefs,
+        lastSync: snapshot.lastSync,
+        lastGoodreadsSync: "",
+        goodreadsError: "",
+        lastError: ""
+      }
+      check("partial-failure disconnect payload returns false", svc.applyStatus(JSON.stringify(discPartialFail)), false)
+      check("partial-failure disconnect applies wiped state and revision", svc.stateRevision + ":" + svc.loans.length + ":" + svc.holds.length + ":" + svc.libraries[0].connected, "6:0:0:false")
+      check("partial-failure disconnect surfaces persistent error banner", svc.actionIsError + ":" + (svc.actionMessage.indexOf("keyring locked") !== -1), "true:true")
+      var revZero = JSON.parse(JSON.stringify(snapshot))
+      revZero.stateRevision = 0
+      svc.applyStatus(JSON.stringify(revZero))
+      check("legacy stateRevision 0 snapshot cannot overwrite disconnected state", svc.stateRevision + ":" + svc.loans.length, "6:0")
       svc.flash("Held at SPL", false)
       check("success flash clears actionIsError", svc.actionIsError + ":" + svc.actionMessage, "false:Held at SPL")
       barPanel.trackFocus(true)

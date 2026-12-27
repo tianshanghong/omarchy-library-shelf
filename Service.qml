@@ -101,17 +101,9 @@ Item {
     }
   }
 
-  function applyStatus(raw) {
-    var parsed = Model.parseStatus(raw)
-    if (!parsed.ok) {
-      if (parsed.error) {
-        flash(parsed.error, true)
-      }
+  function _applyParsedState(parsed) {
+    if (root.stateRevision > 0 && parsed.stateRevision < root.stateRevision) {
       return false
-    }
-    if (parsed.stateRevision > 0 && root.stateRevision > 0 && parsed.stateRevision < root.stateRevision) {
-      if (parsed.actionMessage) flash(parsed.actionMessage, !parsed.actionOk)
-      return true
     }
     if (parsed.stateRevision > 0) root.stateRevision = parsed.stateRevision
     loaded = true
@@ -127,6 +119,22 @@ Item {
     lastGoodreadsSync = parsed.lastGoodreadsSync
     goodreadsError = parsed.goodreadsError || ""
     lastError = parsed.lastError
+    return true
+  }
+
+  function applyStatus(raw) {
+    var parsed = Model.parseStatus(raw)
+    if (!parsed.ok) {
+      if (parsed.hasState) {
+        _applyParsedState(parsed)
+      }
+      var errMsg = parsed.error || parsed.actionMessage
+      if (errMsg) {
+        flash(errMsg, true)
+      }
+      return false
+    }
+    _applyParsedState(parsed)
     if (parsed.actionMessage) flash(parsed.actionMessage, !parsed.actionOk)
     return true
   }
@@ -505,6 +513,7 @@ Item {
       root._stdinPayload = ""
     }
     onExited: function(code) {
+      root._stdinPayload = ""
       root._mutInFlight = false
       root._syncInFlight = false
       root.applyProcessOutput(stdinStdout.text, stdinStderr.text, code)

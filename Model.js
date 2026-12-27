@@ -206,10 +206,12 @@ function sanitizeSearchResult(raw, extraHosts) {
 
 function parseStatus(raw) {
   var data = parseJsonSafe(raw)
-  if (!data) return { ok: false, error: "Invalid status JSON" }
-  if (data.ok === false) {
+  if (!data) return { ok: false, hasState: false, error: "Invalid status JSON" }
+  var isError = data.ok === false
+  if (isError && !Array.isArray(data.libraries)) {
     return {
       ok: false,
+      hasState: false,
       error: neutralizeMarkup(data.error || "Operation failed", 180)
     }
   }
@@ -328,8 +330,11 @@ function parseStatus(raw) {
     }
   }
 
+  var actionMsg = neutralizeMarkup(data.actionMessage || (isError ? data.error : "") || "", 180)
   return {
-    ok: true,
+    ok: !isError,
+    hasState: true,
+    error: isError ? neutralizeMarkup(data.error || data.actionMessage || "Operation failed", 180) : "",
     libraries: libs,
     loans: loans,
     holds: holds,
@@ -343,8 +348,8 @@ function parseStatus(raw) {
     lastGoodreadsSync: String(data.lastGoodreadsSync || ""),
     goodreadsError: neutralizeMarkup(data.goodreadsError || "", 180),
     lastError: neutralizeMarkup(data.lastError || "", 180),
-    actionMessage: neutralizeMarkup(data.actionMessage || "", 180),
-    actionOk: data.actionOk !== false
+    actionMessage: actionMsg,
+    actionOk: !isError && data.actionOk !== false
   }
 }
 

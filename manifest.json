@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "wwang.library-shelf",
   "name": "Library Shelf",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "wwang",
   "license": "MIT",
   "description": "Public library bar widget for Omarchy: track checkouts, hold pickup deadlines, queue positions, renewals, and Libby availability across BiblioCommons and Vega Discover.",

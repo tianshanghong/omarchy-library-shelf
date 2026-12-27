@@ -222,6 +222,20 @@ def library_provider(lib: dict | None) -> str:
     return "bibliocommons"
 
 
+def _is_library_disconnected(lib: dict | None) -> bool:
+    """Return True when a library entry is explicitly marked disconnected."""
+    if not isinstance(lib, dict):
+        return True
+    return str(lib.get("accountState") or "").strip().lower() == "disconnected"
+
+
+def _is_library_connected(lib: dict | None) -> bool:
+    """Return True only when a library is not disconnected and has keyring credentials."""
+    if _is_library_disconnected(lib):
+        return False
+    return KeyringStore.has_credentials(lib["slug"], provider=library_provider(lib))  # type: ignore[index]
+
+
 def validate_goodreads_user(value: str) -> str:
     """Validate Goodreads user ID or slug."""
     raw = str(value or "").strip()
@@ -836,6 +850,10 @@ def safe_request(
     raise RuntimeError("Unreachable")
 
 
+class KeyringUnavailableError(RuntimeError):
+    """Raised when no system keyring backend is available."""
+
+
 class KeyringStore:
     """Secure credential storage backed by libsecret secret-tool with python-keyring fallback."""
 
@@ -902,7 +920,7 @@ class KeyringStore:
     def _backend_delete(cls, service: str, account: str) -> None:
         if shutil.which("secret-tool"):
             try:
-                subprocess.run(
+                res = subprocess.run(
                     ["secret-tool", "clear", "service", service, "username", account],
                     shell=False,
                     check=False,
@@ -910,14 +928,68 @@ class KeyringStore:
                     text=True,
                     timeout=5,
                 )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(
+                    f"Failed to delete credentials from system keyring: {neutralize_markup(exc, 120)}"
+                ) from exc
+            if res.returncode == 0:
+                return
+            stderr_msg = neutralize_markup(getattr(res, "stderr", "") or "", 120)
+            if stderr_msg or res.returncode != 1:
+                raise RuntimeError(
+                    f"Failed to delete credentials from system keyring: {stderr_msg or f'exit {res.returncode}'}"
+                )
+            try:
+                chk = subprocess.run(
+                    ["secret-tool", "lookup", "service", service, "username", account],
+                    shell=False,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(
+                    f"Failed to delete credentials from system keyring: {neutralize_markup(exc, 120)}"
+                ) from exc
+            chk_err = neutralize_markup(getattr(chk, "stderr", "") or "", 120)
+            chk_out = getattr(chk, "stdout", "") or ""
+            if chk_err:
+                raise RuntimeError(f"Failed to delete credentials from system keyring: {chk_err}")
+            if chk.returncode == 0 or bool(chk_out):
+                raise RuntimeError(
+                    "Failed to delete credentials from system keyring: credentials still present"
+                )
+            if chk.returncode != 1:
+                raise RuntimeError(
+                    f"Failed to verify keyring credential removal: exit {chk.returncode}"
+                )
             return
         try:
             import keyring  # type: ignore[import-not-found]
-        except ImportError:
-            return
-        keyring.delete_password(service, account)
+        except ImportError as exc:
+            raise KeyringUnavailableError(
+                "System keyring unavailable: install libsecret (secret-tool) or python-keyring"
+            ) from exc
+        try:
+            keyring.delete_password(service, account)
+        except Exception as exc:
+            delete_err_cls = getattr(getattr(keyring, "errors", None), "PasswordDeleteError", None)
+            if delete_err_cls is not None and isinstance(exc, delete_err_cls):
+                try:
+                    remaining = keyring.get_password(service, account)
+                except Exception as chk_exc:
+                    raise RuntimeError(
+                        f"Failed to delete credentials from system keyring: {neutralize_markup(chk_exc, 120)}"
+                    ) from chk_exc
+                if remaining is None:
+                    return
+                raise RuntimeError(
+                    "Failed to delete credentials from system keyring: credentials still present"
+                ) from exc
+            raise RuntimeError(
+                f"Failed to delete credentials from system keyring: {neutralize_markup(exc, 120)}"
+            ) from exc
 
     @classmethod
     def has_credentials(cls, slug: str, provider: str = "bibliocommons") -> bool:
@@ -956,10 +1028,7 @@ class KeyringStore:
 
     @classmethod
     def delete_credentials(cls, slug: str, provider: str = "bibliocommons") -> None:
-        try:
-            cls._backend_delete(KEYRING_SERVICE, cls._account_key(slug, provider=provider))
-        except Exception:
-            pass
+        cls._backend_delete(KEYRING_SERVICE, cls._account_key(slug, provider=provider))
 
 
 class _LoginFormParser(HTMLParser):
@@ -3410,7 +3479,12 @@ def _dedupe_goodreads(books: list[dict]) -> list[dict]:
     return out
 
 
-def compute_summary(state: dict, ref_date: date | None = None) -> dict:
+def compute_summary(
+    state: dict,
+    ref_date: date | None = None,
+    *,
+    connected_map: dict[str, bool] | None = None,
+) -> dict:
     """Compute urgency counts and status badges for loans, holds, and manual items."""
     ref = ref_date or today_local()
     prefs = state.get("prefs") or {}
@@ -3467,7 +3541,12 @@ def compute_summary(state: dict, ref_date: date | None = None) -> dict:
     connected_libs = [
         lib["slug"]
         for lib in (state.get("libraries") or [])
-        if lib.get("enabled") and KeyringStore.has_credentials(lib["slug"], provider=library_provider(lib))
+        if lib.get("enabled", True)
+        and (
+            connected_map.get(lib["slug"], False)
+            if connected_map is not None
+            else _is_library_connected(lib)
+        )
     ]
     return {
         "readyCount": ready_count,
@@ -3507,7 +3586,7 @@ def _send_notification(summary: str, body: str, urgency: str = "normal") -> bool
     try:
         res = subprocess.run(cmd, shell=False, check=False, capture_output=True, text=True, timeout=5)
         return res.returncode == 0
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -3649,6 +3728,10 @@ def dispatch_notifications(
 
 def public_status_payload(state: dict, extra: dict | None = None) -> dict:
     """Build sanitized JSON payload consumed by QML Service.qml and Panel.qml."""
+    connected_by_slug = {
+        lib["slug"]: _is_library_connected(lib)
+        for lib in (state.get("libraries") or [])
+    }
     libraries_out = []
     for lib in state.get("libraries") or []:
         slug = lib["slug"]
@@ -3667,7 +3750,7 @@ def public_status_payload(state: dict, extra: dict | None = None) -> dict:
                 "branches": lib.get("branches") or [],
                 "enabled": bool(lib.get("enabled", True)),
                 "custom": bool(lib.get("custom", False)),
-                "connected": KeyringStore.has_credentials(slug, provider=provider),
+                "connected": connected_by_slug.get(slug, False),
             }
         )
 
@@ -3687,7 +3770,7 @@ def public_status_payload(state: dict, extra: dict | None = None) -> dict:
         "lastGoodreadsSync": state.get("lastGoodreadsSync") or "",
         "goodreadsError": state.get("goodreadsError") or "",
         "lastError": state.get("lastError") or "",
-        "summary": compute_summary(state),
+        "summary": compute_summary(state, connected_map=connected_by_slug),
     }
     if extra:
         payload.update(extra)
@@ -3703,6 +3786,8 @@ def _login_connected_library(
 ) -> tuple[dict, str, HttpSession, object, tuple[str, tuple[str, str]]]:
     """Resolve library config, load keyring credentials, authenticate, and capture account identity."""
     lib = _find_library(state, slug)
+    if _is_library_disconnected(lib):
+        raise ValueError(f"Connect your {lib['shortName']} card in Accounts first")
     provider = library_provider(lib)
     creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
     if not creds:
@@ -3728,6 +3813,8 @@ def _account_still_matches(
     if not fresh_lib:
         return False
     if require_enabled and not fresh_lib.get("enabled", True):
+        return False
+    if _is_library_disconnected(fresh_lib):
         return False
     if str(fresh_lib.get("accountGeneration") or "") != expected_gen:
         return False
@@ -4000,12 +4087,11 @@ def cmd_sync(
     synced_slugs: set[str] = set()
     synced_any_lib = False
 
-    def sync_one(lib: dict) -> tuple[str, bool, tuple[str, tuple[str, str]] | None, list[dict], list[dict], str]:
+    def sync_one(
+        lib: dict,
+        creds: dict[str, str],
+    ) -> tuple[str, bool, tuple[str, tuple[str, str]] | None, list[dict], list[dict], str]:
         slug = lib["slug"]
-        provider = library_provider(lib)
-        creds = KeyringStore.get_credentials(slug, provider=provider)
-        if not creds:
-            return slug, False, None, [], [], ""
         expected_gen = str(lib.get("accountGeneration") or "")
         expected_creds = (str(creds.get("username") or ""), str(creds.get("pin") or ""))
         identity = (expected_gen, expected_creds)
@@ -4023,15 +4109,17 @@ def cmd_sync(
         except Exception as exc:
             return slug, True, identity, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
 
-    enabled_connected = [
-        lib
-        for lib in (state.get("libraries") or [])
-        if lib.get("enabled", True) and KeyringStore.has_credentials(lib["slug"], provider=library_provider(lib))
-    ]
+    enabled_connected: list[tuple[dict, dict[str, str]]] = []
+    for lib in state.get("libraries") or []:
+        if not lib.get("enabled", True) or _is_library_disconnected(lib):
+            continue
+        creds = KeyringStore.get_credentials(lib["slug"], provider=library_provider(lib))
+        if creds:
+            enabled_connected.append((lib, creds))
     if enabled_connected:
         synced_any_lib = True
         with ThreadPoolExecutor(max_workers=min(4, len(enabled_connected))) as pool:
-            futs = [pool.submit(sync_one, lib) for lib in enabled_connected]
+            futs = [pool.submit(sync_one, lib, creds) for lib, creds in enabled_connected]
             for fut in as_completed(futs):
                 slug, did_sync, identity, loans, holds, err = fut.result()
                 if not did_sync or identity is None:
@@ -4065,7 +4153,7 @@ def cmd_sync(
         fresh_active_slugs = {
             l["slug"]
             for l in (fresh.get("libraries") or [])
-            if l.get("enabled", True) and KeyringStore.has_credentials(l["slug"], provider=library_provider(l))
+            if l.get("enabled", True) and _is_library_connected(l)
         }
         matching_synced_slugs = {
             slug
@@ -4554,7 +4642,9 @@ def main(argv: list[str] | None = None) -> int:
             updated_loans_by_slug: dict[str, list[dict]] = {}
             fetched_identity_by_slug: dict[str, tuple[str, tuple[str, str]]] = {}
             for slug, cids in by_lib.items():
-                lib = _find_library(state, slug)
+                lib = next((l for l in (state.get("libraries") or []) if l.get("slug") == slug), None)
+                if not lib or not lib.get("enabled", True) or _is_library_disconnected(lib):
+                    continue
                 provider = library_provider(lib)
                 creds = KeyringStore.get_credentials(slug, provider=provider)
                 if not creds:
@@ -4747,7 +4837,9 @@ def main(argv: list[str] | None = None) -> int:
                 KeyringStore.set_credentials(
                     fresh_lib["slug"], username, pin, provider=library_provider(fresh_lib)
                 )
+                fresh_lib["accountState"] = "connected"
                 fresh_lib["accountGeneration"] = uuid.uuid4().hex[:16]
+                fresh_lib.pop("keyringDeleteFailed", None)
                 if discovered_branches:
                     fresh_lib["branches"] = discovered_branches
                 if branch:
@@ -4773,18 +4865,41 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "remove-account":
             removed_short = ""
+            keyring_err = ""
 
             def apply_remove_account(fresh: dict) -> None:
-                nonlocal removed_short
+                nonlocal removed_short, keyring_err
                 fresh_lib = _find_library(fresh, args.library)
                 removed_short = fresh_lib["shortName"]
-                KeyringStore.delete_credentials(fresh_lib["slug"], provider=library_provider(fresh_lib))
-                fresh_lib["accountGeneration"] = ""
+                fresh_lib["accountState"] = "disconnected"
+                fresh_lib["accountGeneration"] = uuid.uuid4().hex[:16]
                 fresh["loans"] = [l for l in fresh.get("loans", []) if l.get("library") != fresh_lib["slug"]]
                 fresh["holds"] = [h for h in fresh.get("holds", []) if h.get("library") != fresh_lib["slug"]]
                 _clear_library_error(fresh, fresh_lib["slug"])
+                try:
+                    KeyringStore.delete_credentials(fresh_lib["slug"], provider=library_provider(fresh_lib))
+                except Exception as exc:
+                    keyring_err = neutralize_markup(exc, 140) or "Keyring credential deletion failed"
+                    fresh_lib["keyringDeleteFailed"] = True
+                else:
+                    fresh_lib.pop("keyringDeleteFailed", None)
 
             committed = commit_state_update(apply_remove_account, fallback_state=state)
+            if keyring_err:
+                msg = neutralize_markup(
+                    f"Disconnected {removed_short}, but failed to clear keyring credentials: {keyring_err}",
+                    180,
+                )
+                print(
+                    json.dumps(
+                        public_status_payload(
+                            committed,
+                            {"ok": False, "error": msg, "actionMessage": msg, "actionOk": False},
+                        ),
+                        ensure_ascii=False,
+                    )
+                )
+                return 1
             print(
                 json.dumps(
                     public_status_payload(
@@ -4864,7 +4979,8 @@ def main(argv: list[str] | None = None) -> int:
                         "overdriveKey": od_key,
                         "defaultBranch": "",
                         "branches": [],
-                        "accountGeneration": "",
+                        "accountState": "disconnected",
+                        "accountGeneration": uuid.uuid4().hex[:16],
                         "enabled": True,
                         "custom": True,
                     }
@@ -4882,7 +4998,8 @@ def main(argv: list[str] | None = None) -> int:
                         "overdriveKey": od_key,
                         "defaultBranch": branches[0]["id"] if branches else "",
                         "branches": branches,
-                        "accountGeneration": "",
+                        "accountState": "disconnected",
+                        "accountGeneration": uuid.uuid4().hex[:16],
                         "enabled": True,
                         "custom": True,
                     }
@@ -4902,19 +5019,44 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "remove-library":
             removed_short = ""
+            keyring_err = ""
 
             def apply_remove_library(fresh: dict) -> None:
-                nonlocal removed_short
+                nonlocal removed_short, keyring_err
                 fresh_lib = _find_library(fresh, args.library)
                 slug = fresh_lib["slug"]
                 removed_short = fresh_lib["shortName"]
-                KeyringStore.delete_credentials(slug, provider=library_provider(fresh_lib))
+                was_clean_disconnected = _is_library_disconnected(fresh_lib) and not bool(
+                    fresh_lib.get("keyringDeleteFailed")
+                )
+                try:
+                    KeyringStore.delete_credentials(slug, provider=library_provider(fresh_lib))
+                except KeyringUnavailableError as exc:
+                    if not was_clean_disconnected:
+                        keyring_err = neutralize_markup(exc, 140) or "Keyring credential deletion failed"
+                except Exception as exc:
+                    keyring_err = neutralize_markup(exc, 140) or "Keyring credential deletion failed"
                 fresh["libraries"] = [l for l in (fresh.get("libraries") or []) if l.get("slug") != slug]
                 fresh["loans"] = [l for l in (fresh.get("loans") or []) if l.get("library") != slug]
                 fresh["holds"] = [h for h in (fresh.get("holds") or []) if h.get("library") != slug]
                 _clear_library_error(fresh, slug)
 
             committed = commit_state_update(apply_remove_library, fallback_state=state)
+            if keyring_err:
+                msg = neutralize_markup(
+                    f"Removed {removed_short}, but failed to clear keyring credentials: {keyring_err}",
+                    180,
+                )
+                print(
+                    json.dumps(
+                        public_status_payload(
+                            committed,
+                            {"ok": False, "error": msg, "actionMessage": msg, "actionOk": False},
+                        ),
+                        ensure_ascii=False,
+                    )
+                )
+                return 1
             print(
                 json.dumps(
                     public_status_payload(

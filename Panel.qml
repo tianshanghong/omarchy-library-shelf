@@ -1888,6 +1888,13 @@ Panel {
                     required property var modelData
                     readonly property bool connecting: root.connectingLibrary === modelData.slug
                     property string selectedBranch: modelData.defaultBranch || ""
+                    onConnectingChanged: {
+                      if (!connecting) {
+                        cardInput.text = ""
+                        pinInput.text = ""
+                        customBranchInput.text = ""
+                      }
+                    }
                     width: parent.width
                     implicitHeight: libCardCol.implicitHeight + Style.spacing.md * 2
                     radius: Style.cornerRadius
