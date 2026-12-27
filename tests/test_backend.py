@@ -2054,6 +2054,210 @@ class StateConcurrencyTests(unittest.TestCase):
                 else:
                     os.environ["XDG_DATA_HOME"] = old_xdg
 
+    def test_sync_discards_previous_patron_data_when_account_reconnected_mid_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            store: dict[tuple[str, str], str] = {}
+
+            def fake_get(service: str, account: str) -> str | None:
+                return store.get((service, account))
+
+            def fake_set(service: str, account: str, payload: str) -> None:
+                store[(service, account)] = payload
+
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [
+                    {
+                        "slug": "seattle",
+                        "provider": "bibliocommons",
+                        "name": "SPL",
+                        "shortName": "SPL",
+                        "defaultBranch": "CEN",
+                        "branches": [{"id": "CEN", "name": "Central"}],
+                        "accountGeneration": "gen-a",
+                        "enabled": True,
+                    }
+                ]
+                ls.save_state(seed)
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", side_effect=fake_get),
+                    patch.object(ls.KeyringStore, "_backend_set", side_effect=fake_set),
+                ):
+                    ls.KeyringStore.set_credentials("seattle", "patron-a-card", "1111")
+                    stale_state = ls.load_state()
+                    reconnected = False
+
+                    class PatronBBC:
+                        def login(self, slug, user, pin):
+                            return object(), "ACC-B"
+
+                        def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                            return [{"id": "seattle:b1", "library": "seattle", "title": "Patron B Loan", "dueDate": "2026-12-31"}]
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            return [{"id": "seattle:bh1", "holdId": "bh1", "library": "seattle", "title": "Patron B Hold", "status": "READY_FOR_PICKUP", "expiryDate": "2026-12-30"}]
+
+                    class PatronABC:
+                        def login(self, slug, user, pin):
+                            return object(), "ACC-A"
+
+                        def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                            nonlocal reconnected
+                            if not reconnected:
+                                reconnected = True
+                                payload = json.dumps({"library": "seattle", "username": "patron-b-card", "pin": "2222", "branch": "CEN"})
+                                with (
+                                    patch.object(ls, "BiblioCommonsClient", return_value=PatronBBC()),
+                                    patch("sys.stdin", io.StringIO(payload)),
+                                    patch("sys.stdout", new_callable=io.StringIO),
+                                    patch.object(ls, "dispatch_notifications", return_value=0),
+                                ):
+                                    rc = ls.main(["save-account"])
+                                assert rc == 0
+                            return [{"id": "seattle:a1", "library": "seattle", "title": "Patron A Private Loan", "dueDate": "2026-12-28"}]
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            return [{"id": "seattle:ah1", "holdId": "ah1", "library": "seattle", "title": "Patron A Private Hold", "status": "READY_FOR_PICKUP", "expiryDate": "2026-12-29"}]
+
+                    out = ls.cmd_sync(stale_state, bc_client=PatronABC())
+
+                final = ls.load_state()
+                self.assertEqual([l["title"] for l in final["loans"]], ["Patron B Loan"])
+                self.assertEqual([h["title"] for h in final["holds"]], ["Patron B Hold"])
+                self.assertEqual([l["title"] for l in out["loans"]], ["Patron B Loan"])
+                self.assertEqual([h["title"] for h in out["holds"]], ["Patron B Hold"])
+                self.assertNotEqual(final["libraries"][0]["accountGeneration"], "gen-a")
+                self.assertTrue(final["libraries"][0]["accountGeneration"])
+                self.assertNotIn("accountGeneration", out["libraries"][0])
+                raw_state = ls.state_file_path().read_text(encoding="utf-8")
+                self.assertNotIn("patron-a-card", raw_state)
+                self.assertNotIn("patron-b-card", raw_state)
+                self.assertNotIn("Patron A Private", raw_state)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_sync_discards_previous_patron_when_keyring_replaced_without_generation_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            store: dict[tuple[str, str], str] = {}
+
+            def fake_get(service: str, account: str) -> str | None:
+                return store.get((service, account))
+
+            def fake_set(service: str, account: str, payload: str) -> None:
+                store[(service, account)] = payload
+
+            try:
+                seed = ls.default_state()
+                seed["libraries"] = [
+                    {"slug": "seattle", "provider": "bibliocommons", "name": "SPL", "shortName": "SPL", "enabled": True}
+                ]
+                seed["loans"] = [{"id": "seattle:keep", "library": "seattle", "title": "Current Patron Loan", "dueDate": "2026-12-31"}]
+                ls.save_state(seed)
+                rev_before = ls.load_state()["stateRevision"]
+
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", side_effect=fake_get),
+                    patch.object(ls.KeyringStore, "_backend_set", side_effect=fake_set),
+                ):
+                    ls.KeyringStore.set_credentials("seattle", "patron-a", "1111")
+                    stale_state = ls.load_state()
+
+                    class LegacyRaceBC:
+                        def login(self, slug, user, pin):
+                            return object(), "ACC-A"
+
+                        def fetch_checkouts(self, sess, slug, lib_name, acc_id):
+                            ls.KeyringStore.set_credentials("seattle", "patron-b", "2222")
+                            return [{"id": "seattle:stale", "library": "seattle", "title": "Stale Patron A Loan", "dueDate": "2026-12-28"}]
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            return []
+
+                    out = ls.cmd_sync(stale_state, bc_client=LegacyRaceBC())
+
+                final = ls.load_state()
+                self.assertEqual([l["title"] for l in final["loans"]], ["Current Patron Loan"])
+                self.assertEqual(final["stateRevision"], rev_before)
+                self.assertEqual([l["title"] for l in out["loans"]], ["Current Patron Loan"])
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
+    def test_scoped_hold_mutation_discards_stale_data_if_account_reconnected_mid_action(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = td
+            store: dict[tuple[str, str], str] = {}
+
+            def fake_get(service: str, account: str) -> str | None:
+                return store.get((service, account))
+
+            def fake_set(service: str, account: str, payload: str) -> None:
+                store[(service, account)] = payload
+
+            try:
+                seed = ls.default_state()
+                seed["lastError"] = "seattle: patron b error"
+                seed["libraries"] = [
+                    {
+                        "slug": "seattle",
+                        "provider": "bibliocommons",
+                        "name": "SPL",
+                        "shortName": "SPL",
+                        "defaultBranch": "CEN",
+                        "accountGeneration": "gen-a",
+                        "enabled": True,
+                    }
+                ]
+                seed["holds"] = [
+                    {"id": "seattle:b-hold", "holdId": "bh1", "library": "seattle", "title": "Patron B Hold", "status": "NOT_YET_AVAILABLE", "holdsPosition": 2}
+                ]
+                ls.save_state(seed)
+                with (
+                    patch.object(ls.KeyringStore, "_backend_get", side_effect=fake_get),
+                    patch.object(ls.KeyringStore, "_backend_set", side_effect=fake_set),
+                ):
+                    ls.KeyringStore.set_credentials("seattle", "patron-a", "1111")
+
+                    class HoldRaceBC:
+                        def login(self, slug, user, pin):
+                            return object(), "ACC-A"
+
+                        def place_hold(self, sess, slug, acc_id, metadata_id, material_type="PHYSICAL", branch_id=""):
+                            return {"ok": True, "position": 1}
+
+                        def fetch_holds(self, sess, slug, lib_name, acc_id):
+                            def reconnect(fresh: dict) -> None:
+                                ls.KeyringStore.set_credentials("seattle", "patron-b", "2222")
+                                fresh["libraries"][0]["accountGeneration"] = "gen-b"
+                            ls.commit_state_update(reconnect)
+                            return [{"id": "seattle:a-hold", "holdId": "ah1", "library": "seattle", "title": "Patron A Hold", "status": "NOT_YET_AVAILABLE", "holdsPosition": 1}]
+
+                    with (
+                        patch.object(ls, "BiblioCommonsClient", return_value=HoldRaceBC()),
+                        patch("sys.stdout", new_callable=io.StringIO) as out_buf,
+                    ):
+                        rc = ls.main(["place-hold", "--library=seattle", "--metadata-id=S30C1", "--material-type=PHYSICAL"])
+                self.assertEqual(rc, 0)
+                final = ls.load_state()
+                self.assertEqual([h["title"] for h in final["holds"]], ["Patron B Hold"])
+                self.assertEqual(final["lastError"], "seattle: patron b error")
+                self.assertEqual([h["title"] for h in json.loads(out_buf.getvalue())["holds"]], ["Patron B Hold"])
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+
 
 if __name__ == "__main__":
     unittest.main()

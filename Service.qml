@@ -184,14 +184,14 @@ Item {
 
   function sync(notify, forceGoodreads) {
     if (pluginDir === "") return
-    if (syncProcess.running) return
+    if (syncing) return
     if (!notify) _clearActionFeedback()
-    syncing = true
-    var cmd = ["python3", "-B", helperPath, "sync"]
-    if (notify) cmd.push("--notify")
-    if (forceGoodreads) cmd.push("--force-goodreads")
-    syncProcess.command = cmd
-    syncProcess.running = true
+    var args = ["sync"]
+    if (notify) args.push("--notify")
+    if (forceGoodreads) args.push("--force-goodreads")
+    _mutQueue = _mutQueue.concat([{ kind: "sync", args: args }])
+    _updateBusy()
+    _pumpMutations()
   }
 
   function search(query) {
@@ -352,11 +352,27 @@ Item {
 
   property var _mutQueue: []
   property bool _mutInFlight: false
+  property bool _syncInFlight: false
   property string _stdinPayload: ""
   property string _pendingSearch: ""
 
+  function _hasQueuedSync() {
+    for (var i = 0; i < _mutQueue.length; i++) {
+      if (_mutQueue[i] && _mutQueue[i].kind === "sync") return true
+    }
+    return false
+  }
+
+  function _hasQueuedNonSync() {
+    for (var i = 0; i < _mutQueue.length; i++) {
+      if (_mutQueue[i] && _mutQueue[i].kind !== "sync") return true
+    }
+    return false
+  }
+
   function _updateBusy() {
-    busyAction = _mutInFlight || actionProcess.running || stdinProcess.running || _mutQueue.length > 0
+    syncing = _syncInFlight || syncProcess.running || _hasQueuedSync()
+    busyAction = (_mutInFlight && !_syncInFlight) || actionProcess.running || stdinProcess.running || _hasQueuedNonSync()
   }
 
   function enqueueAction(args) {
@@ -376,11 +392,15 @@ Item {
   }
 
   function _pumpMutations() {
-    if (_mutInFlight || actionProcess.running || stdinProcess.running || _mutQueue.length === 0) return
+    if (_mutInFlight || syncProcess.running || actionProcess.running || stdinProcess.running || _mutQueue.length === 0) return
     var next = _mutQueue[0]
     _mutQueue = _mutQueue.slice(1)
     _mutInFlight = true
-    if (next.kind === "stdin") {
+    _syncInFlight = next.kind === "sync"
+    if (next.kind === "sync") {
+      syncProcess.command = ["python3", "-B", helperPath].concat(next.args)
+      syncProcess.running = true
+    } else if (next.kind === "stdin") {
       _stdinPayload = next.payload
       stdinProcess.command = ["python3", "-B", helperPath, next.subcmd]
       stdinProcess.running = true
@@ -428,8 +448,11 @@ Item {
     stdout: StdioCollector { id: syncStdout; waitForEnd: true }
     stderr: StdioCollector { id: syncStderr; waitForEnd: true }
     onExited: function(code) {
-      root.syncing = false
+      root._mutInFlight = false
+      root._syncInFlight = false
       root.applyProcessOutput(syncStdout.text, syncStderr.text, code)
+      root._updateBusy()
+      root._pumpMutations()
     }
   }
 
@@ -465,6 +488,7 @@ Item {
     stderr: StdioCollector { id: actionStderr; waitForEnd: true }
     onExited: function(code) {
       root._mutInFlight = false
+      root._syncInFlight = false
       root.applyProcessOutput(actionStdout.text, actionStderr.text, code)
       root._updateBusy()
       root._pumpMutations()
@@ -482,6 +506,7 @@ Item {
     }
     onExited: function(code) {
       root._mutInFlight = false
+      root._syncInFlight = false
       root.applyProcessOutput(stdinStdout.text, stdinStderr.text, code)
       root._updateBusy()
       root._pumpMutations()

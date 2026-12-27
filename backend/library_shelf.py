@@ -21,6 +21,7 @@ import csv
 from datetime import date, datetime, timedelta, timezone
 import fcntl
 import hashlib
+import hmac
 from html import unescape
 from html.parser import HTMLParser
 import http.client
@@ -3699,17 +3700,43 @@ def _login_connected_library(
     *,
     bc_client: BiblioCommonsClient,
     vega_client: VegaClient,
-) -> tuple[dict, str, HttpSession, object]:
-    """Resolve library config, load keyring credentials, and authenticate."""
+) -> tuple[dict, str, HttpSession, object, tuple[str, tuple[str, str]]]:
+    """Resolve library config, load keyring credentials, authenticate, and capture account identity."""
     lib = _find_library(state, slug)
     provider = library_provider(lib)
     creds = KeyringStore.get_credentials(lib["slug"], provider=provider)
     if not creds:
         raise ValueError(f"Connect your {lib['shortName']} card in Accounts first")
+    expected_gen = str(lib.get("accountGeneration") or "")
+    expected_creds = (str(creds.get("username") or ""), str(creds.get("pin") or ""))
     prov, sess, auth_ctx = _login_library(
-        lib, creds["username"], creds["pin"], bc_client=bc_client, vega_client=vega_client
+        lib, expected_creds[0], expected_creds[1], bc_client=bc_client, vega_client=vega_client
     )
-    return lib, prov, sess, auth_ctx
+    return lib, prov, sess, auth_ctx, (expected_gen, expected_creds)
+
+
+def _account_still_matches(
+    fresh: dict,
+    slug: str,
+    expected_gen: str,
+    expected_creds: tuple[str, str],
+    *,
+    require_enabled: bool = False,
+) -> bool:
+    """Return True only if `slug` still refers to the exact same connected account."""
+    fresh_lib = next((l for l in (fresh.get("libraries") or []) if l.get("slug") == slug), None)
+    if not fresh_lib:
+        return False
+    if require_enabled and not fresh_lib.get("enabled", True):
+        return False
+    if str(fresh_lib.get("accountGeneration") or "") != expected_gen:
+        return False
+    cur_creds = KeyringStore.get_credentials(slug, provider=library_provider(fresh_lib))
+    if not cur_creds:
+        return False
+    return hmac.compare_digest(str(cur_creds.get("username") or ""), expected_creds[0]) and hmac.compare_digest(
+        str(cur_creds.get("pin") or ""), expected_creds[1]
+    )
 
 
 def _clear_library_error(state: dict, slug: str) -> None:
@@ -3722,22 +3749,42 @@ def _clear_library_error(state: dict, slug: str) -> None:
     state["lastError"] = "; ".join(remaining[:3])
 
 
-def _merge_library_loans(fresh: dict, slug: str, updated_loans: list[dict]) -> None:
-    """Replace only `slug`'s loans in fresh state if `slug` is still configured."""
-    if not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
-        return
+def _merge_library_loans(
+    fresh: dict,
+    slug: str,
+    updated_loans: list[dict],
+    *,
+    expected_identity: tuple[str, tuple[str, str]] | None = None,
+) -> bool:
+    """Replace only `slug`'s loans in fresh state if the same account is still configured."""
+    if expected_identity is not None:
+        if not _account_still_matches(fresh, slug, expected_identity[0], expected_identity[1]):
+            return False
+    elif not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
+        return False
     combined = updated_loans + [l for l in (fresh.get("loans") or []) if l.get("library") != slug]
     fresh["loans"] = combined[:MAX_ITEMS]
+    return True
 
 
-def _merge_library_holds(fresh: dict, slug: str, updated_holds: list[dict]) -> None:
-    """Replace only `slug`'s holds in fresh state and recompute queue deltas."""
-    if not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
-        return
+def _merge_library_holds(
+    fresh: dict,
+    slug: str,
+    updated_holds: list[dict],
+    *,
+    expected_identity: tuple[str, tuple[str, str]] | None = None,
+) -> bool:
+    """Replace only `slug`'s holds in fresh state and recompute queue deltas if the same account is still configured."""
+    if expected_identity is not None:
+        if not _account_still_matches(fresh, slug, expected_identity[0], expected_identity[1]):
+            return False
+    elif not any(l.get("slug") == slug for l in (fresh.get("libraries") or [])):
+        return False
     prev_holds = list(fresh.get("holds") or [])
     combined = updated_holds + [h for h in prev_holds if h.get("library") != slug]
     _apply_hold_position_deltas(prev_holds, combined)
     fresh["holds"] = combined[:MAX_ITEMS]
+    return True
 
 
 def _fetch_goodreads_delta(
@@ -3948,29 +3995,33 @@ def cmd_sync(
     start_revision = int(state.get("stateRevision") or 0)
     fetched_loans_by_slug: dict[str, list[dict]] = {}
     fetched_holds_by_slug: dict[str, list[dict]] = {}
+    fetched_identity_by_slug: dict[str, tuple[str, tuple[str, str]]] = {}
     errors_by_slug: dict[str, str] = {}
     synced_slugs: set[str] = set()
     synced_any_lib = False
 
-    def sync_one(lib: dict) -> tuple[str, bool, list[dict], list[dict], str]:
+    def sync_one(lib: dict) -> tuple[str, bool, tuple[str, tuple[str, str]] | None, list[dict], list[dict], str]:
         slug = lib["slug"]
         provider = library_provider(lib)
         creds = KeyringStore.get_credentials(slug, provider=provider)
         if not creds:
-            return slug, False, [], [], ""
+            return slug, False, None, [], [], ""
+        expected_gen = str(lib.get("accountGeneration") or "")
+        expected_creds = (str(creds.get("username") or ""), str(creds.get("pin") or ""))
+        identity = (expected_gen, expected_creds)
         try:
             prov, sess, auth_ctx = _login_library(
-                lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+                lib, expected_creds[0], expected_creds[1], bc_client=bc, vega_client=vg
             )
             loans = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
             holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
-            return slug, True, loans, holds, ""
+            return slug, True, identity, loans, holds, ""
         except PermissionError as exc:
             if str(exc) == "captcha_required":
-                return slug, True, [], [], f"{slug}: CAPTCHA required; sign in via browser"
-            return slug, True, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
+                return slug, True, identity, [], [], f"{slug}: CAPTCHA required; sign in via browser"
+            return slug, True, identity, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
         except Exception as exc:
-            return slug, True, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
+            return slug, True, identity, [], [], f"{slug}: {neutralize_markup(exc, 120)}"
 
     enabled_connected = [
         lib
@@ -3982,10 +4033,11 @@ def cmd_sync(
         with ThreadPoolExecutor(max_workers=min(4, len(enabled_connected))) as pool:
             futs = [pool.submit(sync_one, lib) for lib in enabled_connected]
             for fut in as_completed(futs):
-                slug, did_sync, loans, holds, err = fut.result()
-                if not did_sync:
+                slug, did_sync, identity, loans, holds, err = fut.result()
+                if not did_sync or identity is None:
                     continue
                 synced_slugs.add(slug)
+                fetched_identity_by_slug[slug] = identity
                 if err:
                     errors_by_slug[slug] = err
                 else:
@@ -4008,28 +4060,39 @@ def cmd_sync(
 
     gr_delta = _fetch_goodreads_delta(state, gr, explicit=force_goodreads) if should_sync_gr else None
 
-    def apply_sync(fresh: dict) -> None:
+    def apply_sync(fresh: dict) -> bool:
         concurrent_write = int(fresh.get("stateRevision") or 0) != start_revision
         fresh_active_slugs = {
             l["slug"]
             for l in (fresh.get("libraries") or [])
             if l.get("enabled", True) and KeyringStore.has_credentials(l["slug"], provider=library_provider(l))
         }
-        if synced_slugs:
+        matching_synced_slugs = {
+            slug
+            for slug in synced_slugs
+            if _account_still_matches(
+                fresh,
+                slug,
+                fetched_identity_by_slug[slug][0],
+                fetched_identity_by_slug[slug][1],
+                require_enabled=True,
+            )
+        }
+        if matching_synced_slugs:
             prev_fresh_loans = list(fresh.get("loans") or [])
             prev_fresh_holds = list(fresh.get("holds") or [])
             merged_loans = [
                 item for item in prev_fresh_loans
-                if item.get("library") not in synced_slugs
-                or (item.get("library") in errors_by_slug and item.get("library") in fresh_active_slugs)
+                if item.get("library") not in matching_synced_slugs
+                or item.get("library") in errors_by_slug
             ]
             merged_holds = [
                 item for item in prev_fresh_holds
-                if item.get("library") not in synced_slugs
-                or (item.get("library") in errors_by_slug and item.get("library") in fresh_active_slugs)
+                if item.get("library") not in matching_synced_slugs
+                or item.get("library") in errors_by_slug
             ]
-            for slug in synced_slugs:
-                if slug in errors_by_slug or slug not in fresh_active_slugs:
+            for slug in matching_synced_slugs:
+                if slug in errors_by_slug:
                     continue
                 merged_loans.extend(fetched_loans_by_slug.get(slug) or [])
                 merged_holds.extend(fetched_holds_by_slug.get(slug) or [])
@@ -4037,24 +4100,26 @@ def cmd_sync(
             _apply_hold_position_deltas(prev_fresh_holds, merged_holds)
             fresh["holds"] = merged_holds[:MAX_ITEMS]
 
-        if gr_delta is not None:
-            _apply_goodreads_delta(fresh, gr_delta, concurrent_write=concurrent_write)
+        gr_applied = _apply_goodreads_delta(fresh, gr_delta, concurrent_write=concurrent_write) if gr_delta is not None else False
+        if synced_slugs and not matching_synced_slugs and not gr_applied:
+            return False
 
         fresh["lastSync"] = now_utc_iso()
         active_new_errors = [
-            err for slug, err in errors_by_slug.items() if slug in fresh_active_slugs
+            err for slug, err in errors_by_slug.items() if slug in matching_synced_slugs
         ]
         preserved_errors = [
             part.strip()
             for part in str(fresh.get("lastError") or "").split(";")
             if part.strip()
-            and part.strip().split(":", 1)[0] not in synced_slugs
+            and part.strip().split(":", 1)[0] not in matching_synced_slugs
             and part.strip().split(":", 1)[0] in fresh_active_slugs
         ]
         combined_errors = active_new_errors + preserved_errors
         fresh["lastError"] = "; ".join(combined_errors[:3]) if combined_errors else ""
-        if notify or synced_any_lib:
+        if notify or bool(matching_synced_slugs):
             dispatch_notifications(fresh)
+        return True
 
     committed = commit_state_update(apply_sync, fallback_state=state)
     return public_status_payload(committed)
@@ -4413,7 +4478,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "status":
-            print(json.dumps(public_status_payload(state), ensure_ascii=False))
+            with state_lock():
+                fresh = load_state()
+                payload = public_status_payload(fresh)
+            print(json.dumps(payload, ensure_ascii=False))
             return 0
 
         if args.cmd == "clear-error":
@@ -4439,7 +4507,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "renew":
-            lib, prov, sess, auth_ctx = _login_connected_library(
+            lib, prov, sess, auth_ctx, expected_identity = _login_connected_library(
                 state, args.library, bc_client=bc, vega_client=vg
             )
             if prov == "vega":
@@ -4448,9 +4516,11 @@ def main(argv: list[str] | None = None) -> int:
                 res = bc.renew_checkouts(sess, lib["slug"], str(auth_ctx), [args.checkout_id])
             updated_loans = _fetch_library_loans(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
 
-            def apply_renew(fresh: dict) -> None:
-                _merge_library_loans(fresh, lib["slug"], updated_loans)
+            def apply_renew(fresh: dict) -> bool:
+                if not _merge_library_loans(fresh, lib["slug"], updated_loans, expected_identity=expected_identity):
+                    return False
                 _clear_library_error(fresh, lib["slug"])
+                return True
 
             committed = commit_state_update(apply_renew, fallback_state=state)
             msg = f"Renewed {res['renewed']} item" if res["renewed"] else ("; ".join(res["messages"]) or "Not eligible to renew")
@@ -4482,14 +4552,17 @@ def main(argv: list[str] | None = None) -> int:
             total_renewed = 0
             msgs = []
             updated_loans_by_slug: dict[str, list[dict]] = {}
+            fetched_identity_by_slug: dict[str, tuple[str, tuple[str, str]]] = {}
             for slug, cids in by_lib.items():
                 lib = _find_library(state, slug)
                 provider = library_provider(lib)
                 creds = KeyringStore.get_credentials(slug, provider=provider)
                 if not creds:
                     continue
+                expected_gen = str(lib.get("accountGeneration") or "")
+                expected_creds = (str(creds.get("username") or ""), str(creds.get("pin") or ""))
                 prov, sess, auth_ctx = _login_library(
-                    lib, creds["username"], creds["pin"], bc_client=bc, vega_client=vg
+                    lib, expected_creds[0], expected_creds[1], bc_client=bc, vega_client=vg
                 )
                 if prov == "vega":
                     res = vg.renew_checkouts(sess, lib, auth_ctx, cids)  # type: ignore[arg-type]
@@ -4500,14 +4573,19 @@ def main(argv: list[str] | None = None) -> int:
                 updated_loans_by_slug[slug] = _fetch_library_loans(
                     prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg
                 )
+                fetched_identity_by_slug[slug] = (expected_gen, expected_creds)
 
             def apply_renew_all(fresh: dict) -> bool:
                 if not updated_loans_by_slug:
                     return False
+                changed = False
                 for slug, updated_loans in updated_loans_by_slug.items():
-                    _merge_library_loans(fresh, slug, updated_loans)
-                    _clear_library_error(fresh, slug)
-                return True
+                    if _merge_library_loans(
+                        fresh, slug, updated_loans, expected_identity=fetched_identity_by_slug[slug]
+                    ):
+                        _clear_library_error(fresh, slug)
+                        changed = True
+                return changed
 
             committed = commit_state_update(apply_renew_all, fallback_state=state)
             msg = f"Renewed {total_renewed} item(s)" + (f" ({'; '.join(msgs[:2])})" if msgs else "")
@@ -4516,7 +4594,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "place-hold":
-            lib, prov, sess, auth_ctx = _login_connected_library(
+            lib, prov, sess, auth_ctx, expected_identity = _login_connected_library(
                 state, args.library, bc_client=bc, vega_client=vg
             )
             branch = args.branch or lib.get("defaultBranch") or ""
@@ -4526,9 +4604,11 @@ def main(argv: list[str] | None = None) -> int:
                 res = bc.place_hold(sess, lib["slug"], str(auth_ctx), args.metadata_id, args.material_type, branch)
             updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
 
-            def apply_place_hold(fresh: dict) -> None:
-                _merge_library_holds(fresh, lib["slug"], updated_holds)
+            def apply_place_hold(fresh: dict) -> bool:
+                if not _merge_library_holds(fresh, lib["slug"], updated_holds, expected_identity=expected_identity):
+                    return False
                 _clear_library_error(fresh, lib["slug"])
+                return True
 
             committed = commit_state_update(apply_place_hold, fallback_state=state)
             pos = res.get("position", 0)
@@ -4537,7 +4617,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "cancel-hold":
-            lib, prov, sess, auth_ctx = _login_connected_library(
+            lib, prov, sess, auth_ctx, expected_identity = _login_connected_library(
                 state, args.library, bc_client=bc, vega_client=vg
             )
             if prov == "vega":
@@ -4546,9 +4626,11 @@ def main(argv: list[str] | None = None) -> int:
                 bc.cancel_hold(sess, lib["slug"], str(auth_ctx), args.hold_id, args.metadata_id)
             updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
 
-            def apply_cancel_hold(fresh: dict) -> None:
-                _merge_library_holds(fresh, lib["slug"], updated_holds)
+            def apply_cancel_hold(fresh: dict) -> bool:
+                if not _merge_library_holds(fresh, lib["slug"], updated_holds, expected_identity=expected_identity):
+                    return False
                 _clear_library_error(fresh, lib["slug"])
+                return True
 
             committed = commit_state_update(apply_cancel_hold, fallback_state=state)
             msg = f"Cancelled hold at {lib['shortName']}"
@@ -4556,7 +4638,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "suspend-hold":
-            lib, prov, sess, auth_ctx = _login_connected_library(
+            lib, prov, sess, auth_ctx, expected_identity = _login_connected_library(
                 state, args.library, bc_client=bc, vega_client=vg
             )
             suspended = not args.resume
@@ -4570,9 +4652,11 @@ def main(argv: list[str] | None = None) -> int:
                 res = bc.update_hold_suspension(sess, lib["slug"], str(auth_ctx), args.hold_id, suspended, end_date)
             updated_holds = _fetch_library_holds(prov, sess, lib, auth_ctx, bc_client=bc, vega_client=vg)
 
-            def apply_suspend_hold(fresh: dict) -> None:
-                _merge_library_holds(fresh, lib["slug"], updated_holds)
+            def apply_suspend_hold(fresh: dict) -> bool:
+                if not _merge_library_holds(fresh, lib["slug"], updated_holds, expected_identity=expected_identity):
+                    return False
                 _clear_library_error(fresh, lib["slug"])
+                return True
 
             committed = commit_state_update(apply_suspend_hold, fallback_state=state)
             if suspended:
@@ -4663,6 +4747,7 @@ def main(argv: list[str] | None = None) -> int:
                 KeyringStore.set_credentials(
                     fresh_lib["slug"], username, pin, provider=library_provider(fresh_lib)
                 )
+                fresh_lib["accountGeneration"] = uuid.uuid4().hex[:16]
                 if discovered_branches:
                     fresh_lib["branches"] = discovered_branches
                 if branch:
@@ -4694,6 +4779,7 @@ def main(argv: list[str] | None = None) -> int:
                 fresh_lib = _find_library(fresh, args.library)
                 removed_short = fresh_lib["shortName"]
                 KeyringStore.delete_credentials(fresh_lib["slug"], provider=library_provider(fresh_lib))
+                fresh_lib["accountGeneration"] = ""
                 fresh["loans"] = [l for l in fresh.get("loans", []) if l.get("library") != fresh_lib["slug"]]
                 fresh["holds"] = [h for h in fresh.get("holds", []) if h.get("library") != fresh_lib["slug"]]
                 _clear_library_error(fresh, fresh_lib["slug"])
@@ -4778,6 +4864,7 @@ def main(argv: list[str] | None = None) -> int:
                         "overdriveKey": od_key,
                         "defaultBranch": "",
                         "branches": [],
+                        "accountGeneration": "",
                         "enabled": True,
                         "custom": True,
                     }
@@ -4795,6 +4882,7 @@ def main(argv: list[str] | None = None) -> int:
                         "overdriveKey": od_key,
                         "defaultBranch": branches[0]["id"] if branches else "",
                         "branches": branches,
+                        "accountGeneration": "",
                         "enabled": True,
                         "custom": True,
                     }

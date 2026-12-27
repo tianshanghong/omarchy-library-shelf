@@ -291,6 +291,9 @@ ShellRoot {
       check("dismissNotice clears actionMessage, lastError, and actionIsError", svc.actionMessage + ":" + svc.lastError + ":" + svc.actionIsError, "::false")
       svc.enqueueStdin("update-prefs", { returnWarnDays: 5 })
       check("unified mutation queue serializes stdin behind clear-error", svc.busyAction + ":" + svc._mutQueue.length + ":" + (svc._mutQueue[0] ? svc._mutQueue[0].kind : ""), "true:1:stdin")
+      svc.sync(false, false)
+      svc.sync(false, false)
+      check("sync queues behind active mutation and coalesces duplicates", svc.syncing + ":" + svc._mutQueue.length + ":" + (svc._mutQueue[1] ? svc._mutQueue[1].kind : ""), "true:2:sync")
       var revNew = JSON.parse(JSON.stringify(snapshot))
       revNew.stateRevision = 5
       revNew.prefs.returnWarnDays = 6
